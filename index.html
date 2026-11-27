@@ -105,7 +105,7 @@
     <button id="b_test">Tester la voix</button>
     <button id="b_forget">Oublier la conversation</button>
   </div>
-  <div class="btns"><button id="b_diag">Diagnostic</button></div>
+  <div class="btns"><button id="b_diag">Diagnostic</button><button id="b_mic">Tester le micro</button></div>
   <pre id="diag" style="white-space:pre-wrap;font-size:13px;color:#bfe;background:#07121a;border-radius:9px;padding:10px;display:none"></pre>
   <div class="btns">
     <button id="b_close">Annuler</button>
@@ -394,7 +394,7 @@ function listen(followUp = false) {
   if (!SR) { say("La reconnaissance vocale n'est pas disponible ici. Ouvre-moi dans Google Chrome.", 'sad', true); return; }
   interrupt(); setState('listening'); chirp(600, 1100);
   const r = new SR(); r.lang = cfg.lang; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1; rec = r;
-  let txt = '';
+  let txt = ''; lastRecError = '';
   r.onresult = e => { txt = Array.from(e.results).map(x => x[0].transcript).join(''); showSub('« ' + txt + ' »', true); };
   r.onerror = e => {
     lastRecError = e.error;
@@ -411,7 +411,11 @@ function listen(followUp = false) {
     if (rec !== r) return; rec = null;
     const t = txt.trim();
     if (t) handleUser(t);
-    else if (state === 'listening') { setState('idle'); hideSubLater(500); if (!followUp) chirp(700, 400); }
+    else if (state === 'listening') {
+      setState('idle');
+      if (!followUp) { chirp(700, 400); showSub("Je n'ai rien entendu" + (lastRecError ? ' (' + lastRecError + ')' : '') + '.'); hideSubLater(3000); }
+      else hideSubLater(500);
+    }
   };
   try { r.start(); } catch (e) { rec = null; setState('idle'); }
 }
@@ -808,6 +812,20 @@ $('#b_diag').onclick = async () => {
     } catch (e) { log('Test IA : échec ✗ ' + e.message); }
   }
   cfg = keep;
+};
+$('#b_mic').onclick = () => {
+  const out = $('#diag'); out.style.display = 'block';
+  if (!SR) { out.textContent = 'Reconnaissance vocale absente : ouvre la page dans Chrome.'; return; }
+  const lang = $('#s_lang').value, t0 = Date.now(), lines = [];
+  const log = t => { lines.push(((Date.now() - t0) / 1000).toFixed(1) + ' s  ' + t); out.textContent = lines.join('\n'); };
+  stopRec();
+  const r = new SR(); r.lang = lang; r.interimResults = true; r.continuous = false;
+  log('Test micro (' + lang + ') : parle après « start »…');
+  ['start', 'audiostart', 'soundstart', 'speechstart', 'speechend', 'soundend', 'audioend', 'nomatch'].forEach(ev => r.addEventListener(ev, () => log(ev)));
+  r.onresult = e => log('résultat : « ' + Array.from(e.results).map(x => x[0].transcript).join('') + ' »' + (e.results[e.results.length - 1].isFinal ? ' (final)' : ''));
+  r.onerror = e => log('ERREUR : ' + e.error + (e.message ? ' – ' + e.message : ''));
+  r.onend = () => log('fin du test');
+  try { r.start(); } catch (e) { log('impossible de démarrer : ' + e.message); }
 };
 $('#b_forget').onclick = () => { history = []; $('#b_forget').textContent = 'Conversation oubliée ✓'; setTimeout(() => $('#b_forget').textContent = 'Oublier la conversation', 1500); };
 </script>
