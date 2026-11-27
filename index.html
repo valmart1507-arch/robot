@@ -87,7 +87,14 @@
     <input id="s_rate" type="range" min="0.6" max="1.6" step="0.05"></label>
   <label>Hauteur de la voix : <span id="v_pitch"></span>
     <input id="s_pitch" type="range" min="0.5" max="2" step="0.05"></label>
-  <label>Couleur des yeux
+  <label>Style du visage
+    <select id="s_style">
+      <option value="kawaii">Kawaii (traits blancs, 24 expressions)</option>
+      <option value="neon">Néon (gros yeux lumineux)</option>
+    </select></label>
+  <label>Couleur des yeux kawaii
+    <input id="s_kcolor" type="color"></label>
+  <label>Couleur des yeux néon
     <input id="s_color" type="color"></label>
   <label>Orientation de l'écran
     <select id="s_orient">
@@ -95,8 +102,13 @@
       <option value="portrait">Portrait</option>
       <option value="any">Libre</option>
     </select></label>
+  <label>Reconnaissance de ta voix
+    <select id="s_stt">
+      <option value="direct">Le robot enregistre et l'IA transcrit (recommandé)</option>
+      <option value="chrome">Reconnaissance vocale de Chrome</option>
+    </select></label>
   <label class="chk"><input id="s_followUp" type="checkbox"> Conversation continue (réécoute après chaque réponse)</label>
-  <label class="chk"><input id="s_handsfree" type="checkbox"> Mains libres : écoute en permanence et réagit à son nom</label>
+  <label class="chk"><input id="s_handsfree" type="checkbox"> Mains libres : écoute en permanence et réagit à son nom (seulement avec la reconnaissance de Chrome)</label>
   <label class="chk"><input id="s_subtitles" type="checkbox"> Afficher les sous-titres</label>
   <label class="chk"><input id="s_clock" type="checkbox"> Afficher l'heure pendant la veille</label>
   <label>Mise en veille après (minutes sans interaction)
@@ -129,7 +141,7 @@ const $ = s => document.querySelector(s);
 const DEF = {
   provider: 'gemini', keyGemini: '', modelGemini: '', keyGroq: '', modelGroq: '',
   apiKey: '', model: 'claude-haiku-5-5', name: 'Lumi', lang: 'fr-CA', voice: '',
-  rate: 1.05, pitch: 1.3, color: '#38f6ff', orient: 'landscape',
+  stt: 'direct', style: 'kawaii', kcolor: '#ffffff', rate: 1.05, pitch: 1.3, color: '#38f6ff', orient: 'landscape',
   followUp: true, handsfree: false, subtitles: true, clock: true, sleepMin: 5,
   persona: "Tu es un petit robot de bureau espiègle, curieux et affectueux qui vit dans un ancien téléphone. " +
            "Tu as de l'humour, tu poses parfois des questions en retour, et tu parles comme à l'oral, simplement."
@@ -141,7 +153,9 @@ function saveCfg() { try { localStorage.setItem('lumi-cfg', JSON.stringify(cfg))
 const RULES = "\n\nRègles : tes réponses sont lues à voix haute par une synthèse vocale. " +
   "Réponds en 1 à 3 phrases courtes, sans listes, sans markdown, sans émojis, sans URL. " +
   "Commence TOUJOURS ta réponse par une seule étiquette d'émotion entre crochets, choisie parmi : " +
-  "[neutral] [happy] [sad] [surprised] [angry] [love] [sleepy] [thinking]. " +
+  "[neutral] [calm] [happy] [joy] [laugh] [love] [shy] [cute] [cuddly] [playful] [mischievous] [curious] [surprised] " +
+  "[thinking] [suspicious] [bored] [sleepy] [sad] [cry] [sob] [annoyed] [angry] [dizzy] [evil]. " +
+  "Choisis celle qui colle le mieux à ce que tu ressens, et varie tes émotions. " +
   "Exemple : « [happy] Oh, super idée ! » L'étiquette anime tes yeux et n'est pas prononcée.";
 
 /* ---------- Canvas et yeux ---------- */
@@ -166,7 +180,7 @@ const EXPR = {
   listening: { w: 98,  h: 124, r: 34, lt: 0,   lb: 0,   tilt: 0,    dy: -3 },
   asleep:    { w: 96,  h: 110, r: 26, lt: .95, lb: 0,   tilt: 0,    dy: 10 }
 };
-const MOOD_ALIASES = { joie: 'happy', content: 'happy', triste: 'sad', surpris: 'surprised', colere: 'angry',
+const MOOD_ALIASES = { rire: 'laugh', timide: 'shy', mignon: 'cute', taquin: 'playful', curieux: 'curious', pleure: 'cry', etourdi: 'dizzy', fache: 'angry', joie: 'happy', content: 'happy', triste: 'sad', surpris: 'surprised', colere: 'angry',
   amour: 'love', fatigue: 'sleepy', pense: 'thinking', neutre: 'neutral' };
 const cur = Object.assign({}, EXPR.neutral);
 const gaze = { x: 0, y: 0 }, gazeT = { x: 0, y: 0 };
@@ -215,7 +229,7 @@ let blinkStart = -1, nextBlink = 0, nextSacc = 0, zzz = [];
 function setState(s) { state = s; if (s !== 'asleep') lastAct = Date.now(); }
 function setMood(m, ms = 0) {
   m = (m || 'neutral').toLowerCase(); m = MOOD_ALIASES[m] || m;
-  if (!EXPR[m] || m === 'asleep' || m === 'listening') m = 'neutral';
+  if ((!EXPR[m] && !FACES[m]) || m === 'asleep' || m === 'listening') m = 'neutral';
   mood = m; moodUntil = Date.now() + ms;
 }
 function exprNow() {
@@ -226,14 +240,150 @@ function exprNow() {
   return 'neutral';
 }
 
+/* ---------- Style « kawaii » : yeux en traits blancs, sans bouche ---------- */
+// e = forme des yeux ; extras : tears (larmes), blush (joues roses), vein (marque de colère)
+const FACES = {
+  neutral:     { e: 'dot' },
+  calm:        { e: 'line' },
+  happy:       { e: 'arcUp' },
+  joy:         { e: 'halfBottom' },
+  laugh:       { e: 'squeeze' },
+  love:        { e: 'arcUp', blush: 1 },
+  shy:         { e: 'stripes', blush: 1 },
+  cute:        { e: 'smallring', blush: 1 },
+  cuddly:      { e: 'cup', blush: 1 },
+  playful:     { e: 'halfTop' },
+  mischievous: { e: 'wedge' },
+  curious:     { e: 'ring' },
+  surprised:   { e: 'ring', big: 1 },
+  thinking:    { e: 'dot', small: 1 },
+  suspicious:  { e: 'halfLid' },
+  bored:       { e: 'halfLid', flat: 1 },
+  sleepy:      { e: 'halfLid', flat: 1 },
+  sad:         { e: 'ring', tears: 1 },
+  cry:         { e: 'line', tears: 1 },
+  sob:         { e: 'tt' },
+  annoyed:     { e: 'halfLid', vein: 1 },
+  angry:       { e: 'angryDot', vein: 1 },
+  dizzy:       { e: 'swirl' },
+  evil:        { e: 'triangle' },
+  listening:   { e: 'ring' },
+  asleep:      { e: 'line' }
+};
+// Équivalences pour le style néon (qui a moins d'expressions)
+const NEON_MAP = { calm: 'happy', joy: 'happy', laugh: 'happy', shy: 'love', cute: 'happy', cuddly: 'love',
+  playful: 'happy', mischievous: 'angry', curious: 'surprised', suspicious: 'thinking', bored: 'sleepy',
+  cry: 'sad', sob: 'sad', annoyed: 'angry', dizzy: 'surprised', evil: 'angry' };
+const neonExpr = n => EXPR[n] || EXPR[NEON_MAP[n]] || EXPR.neutral;
+const BLINKABLE = new Set(['dot', 'ring', 'smallring', 'halfTop', 'halfBottom', 'wedge', 'angryDot', 'halfLid', 'triangle', 'cup']);
+const EX = 100, EY = 0;
+let faceCur = 'neutral', facePrev = 'neutral', faceT = 0;
+
+function drawEyeK(f, side, t, pulse) {
+  const mx = x => x * -side;           // +x = vers le centre du visage
+  const c = ctx;
+  c.beginPath();
+  switch (f.e) {
+    case 'line': c.moveTo(-36, 0); c.lineTo(36, 0); c.stroke(); break;
+    case 'dot': { const r = f.small ? 13 : 18; c.arc(0, 0, r, 0, Math.PI * 2); c.fill(); break; }
+    case 'ring': { const r = (f.big ? 34 : 28) + pulse; c.arc(0, 0, r, 0, Math.PI * 2); c.stroke(); break; }
+    case 'smallring': c.lineWidth = 7; c.arc(0, 0, 11, 0, Math.PI * 2); c.stroke(); break;
+    case 'halfTop': c.arc(0, 12, 34, Math.PI, Math.PI * 2); c.closePath(); c.fill(); break;
+    case 'halfBottom': c.moveTo(-34, -12); c.lineTo(34, -12); c.arc(0, -12, 34, 0, Math.PI); c.closePath(); c.stroke(); break;
+    case 'arcUp': c.arc(0, 14, 30, Math.PI * 1.08, Math.PI * 1.92); c.stroke(); break;
+    case 'cup': c.arc(mx(14), 0, 30, side < 0 ? Math.PI * 0.3 : Math.PI * 1.3, side < 0 ? Math.PI * 1.7 : Math.PI * 0.7); c.stroke(); break;
+    case 'wedge':
+      c.moveTo(mx(-36), -20); c.lineTo(mx(34), 6);
+      c.quadraticCurveTo(mx(26), 28, mx(-4), 26); c.quadraticCurveTo(mx(-36), 20, mx(-36), -20);
+      c.closePath(); c.fill(); break;
+    case 'angryDot':
+      c.arc(0, 10, 14, 0, Math.PI * 2); c.fill();
+      c.beginPath(); c.moveTo(mx(-30), -26); c.lineTo(mx(26), -10); c.stroke(); break;
+    case 'halfLid': {
+      c.moveTo(-38, -8); c.lineTo(38, -8); c.stroke();
+      c.beginPath(); c.arc(0, -8, 26, 0, Math.PI); c.stroke();
+      c.beginPath(); c.arc(f.flat ? 0 : mx(-8), 4, 9, 0, Math.PI * 2); c.fill(); break;
+    }
+    case 'squeeze': c.moveTo(mx(-26), -20); c.lineTo(mx(24), 0); c.lineTo(mx(-26), 20); c.stroke(); break;
+    case 'swirl': {
+      c.lineWidth = 6; const rot = t * 4 * -side;
+      for (let a = 0; a < Math.PI * 4; a += 0.15) {
+        const r = 3 + a * 2.4, x = Math.cos(a + rot) * r, y = Math.sin(a + rot) * r;
+        a === 0 ? c.moveTo(x, y) : c.lineTo(x, y);
+      }
+      c.stroke(); break;
+    }
+    case 'stripes': c.lineWidth = 7; for (const y of [-13, 0, 13]) { c.moveTo(-28, y); c.lineTo(28, y); } c.stroke(); break;
+    case 'tt': {
+      const drip = 22 + Math.sin(t * 5) * 4;
+      c.moveTo(-32, -18); c.lineTo(32, -18);
+      c.moveTo(-14, -18); c.lineTo(-14, drip); c.moveTo(14, -18); c.lineTo(14, drip); c.stroke(); break;
+    }
+    case 'triangle': c.moveTo(mx(-32), -24); c.lineTo(mx(32), 20); c.lineTo(mx(-32), 20); c.closePath(); c.stroke(); break;
+  }
+}
+function drawFaceK(name, alpha, sc, blink, t, breathe) {
+  const f = FACES[name] || FACES.neutral;
+  const pulse = state === 'listening' && recState ? clamp(micLevel * 120, 0, 10) : 0;
+  const bob = state === 'speaking' ? Math.abs(Math.sin(t * 9)) * 4 : 0;
+  ctx.save();
+  ctx.globalAlpha = alpha * (state === 'asleep' ? 0.55 : 1);
+  ctx.translate(W / 2 + gaze.x * S * 0.9, H / 2 + (gaze.y * 0.9 + breathe - bob) * S);
+  ctx.scale(S * sc * 1.15, S * sc * 1.15);
+  const col = rgbStr(colCur);
+  ctx.strokeStyle = ctx.fillStyle = col; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.shadowColor = col; ctx.shadowBlur = 6;
+  for (const side of [-1, 1]) {
+    ctx.save(); ctx.translate(side * EX, EY);
+    if (BLINKABLE.has(f.e)) ctx.scale(1, Math.max(0.08, blink));
+    ctx.lineWidth = 8; drawEyeK(f, side, t, pulse);
+    ctx.restore();
+  }
+  ctx.shadowBlur = 0;
+  if (f.blush) {
+    ctx.fillStyle = 'rgba(255,110,165,0.75)';
+    for (const side of [-1, 1]) { ctx.beginPath(); ctx.ellipse(side * (EX + 6), EY + 42, 22, 8, 0, 0, Math.PI * 2); ctx.fill(); }
+  }
+  if (f.tears) {
+    ctx.fillStyle = '#7cc8ff';
+    for (const side of [-1, 1]) {
+      const k = ((t * 0.8 + (side > 0 ? 0.5 : 0)) % 1), y = EY + 44 + k * 40;
+      ctx.globalAlpha = alpha * (1 - k);
+      ctx.beginPath(); ctx.moveTo(side * EX, y - 14);
+      ctx.quadraticCurveTo(side * EX + 11, y + 4, side * EX, y + 10);
+      ctx.quadraticCurveTo(side * EX - 11, y + 4, side * EX, y - 14); ctx.fill();
+    }
+    ctx.globalAlpha = alpha;
+  }
+  if (f.vein) {   // marque de colère en haut à droite
+    ctx.strokeStyle = '#ff6b6b'; ctx.lineWidth = 6;
+    const vx = EX + 44, vy = EY - 50, g = 4, l = 11;
+    ctx.beginPath();
+    for (const [sx, sy] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+      ctx.moveTo(vx + sx * g, vy + sy * (g + l)); ctx.quadraticCurveTo(vx + sx * g, vy + sy * g, vx + sx * (g + l), vy + sy * g);
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawKawaii(now, t, blink, breathe) {
+  const name = exprNow();
+  if (name !== faceCur) { facePrev = faceCur; faceCur = name; faceT = now; }
+  const k = Math.min(1, (now - faceT) / 180);
+  if (k < 1) drawFaceK(facePrev, 1 - k, 1 - 0.08 * k, blink, t, breathe);
+  drawFaceK(faceCur, k, 0.92 + 0.08 * k, blink, t, breathe);
+}
+const IDLE_FACES = ['calm', 'happy', 'cute', 'curious', 'playful', 'joy', 'cuddly', 'love', 'suspicious'];
+let nextIdleFace = performance.now() + 8000;
+
 function frame(now) {
   const t = now / 1000;
-  const ex = EXPR[exprNow()];
+  const ex = neonExpr(exprNow());
   for (const k in cur) cur[k] += ((ex[k] || 0) - cur[k]) * 0.16;
 
   // couleur
   const m = exprNow();
-  const target = m === 'love' ? [255, 95, 162] : m === 'angry' ? [255, 90, 74] : hexRgb(cfg.color);
+  const target = cfg.style === 'kawaii' ? hexRgb(cfg.kcolor) : m === 'love' ? [255, 95, 162] : m === 'angry' ? [255, 90, 74] : hexRgb(cfg.color);
   for (let i = 0; i < 3; i++) colCur[i] += (target[i] - colCur[i]) * 0.08;
 
   // clignement
@@ -265,7 +415,7 @@ function frame(now) {
   // animation selon l'état
   let hMul = blink, glow = 18;
   if (state === 'speaking') hMul *= 1 + 0.05 * Math.sin(t * 16) + 0.03 * Math.sin(t * 7.3);
-  if (state === 'listening') { hMul *= 1 + 0.03 * Math.sin(t * 4); glow = 30 + 14 * Math.sin(t * 5); }
+  if (state === 'listening') { hMul *= 1 + 0.03 * Math.sin(t * 4); glow = recState ? 20 + clamp(micLevel * 900, 0, 45) : 30 + 14 * Math.sin(t * 5); }
   const breathe = Math.sin(t * 1.6) * 2;
 
   // mise en veille
@@ -273,13 +423,21 @@ function frame(now) {
 
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
   ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
-  ctx.globalAlpha = state === 'asleep' ? 0.55 : 1;
-  const cy = H / 2 + (cur.dy + breathe + gaze.y) * S;
-  for (const side of [-1, 1]) {
-    const cx = W / 2 + (side * 85 + gaze.x) * S;
-    drawEye(cx, cy, cur, side, hMul, glow, colCur);
+  // petites expressions spontanées quand il est au repos
+  if (state === 'idle' && !touching && now > nextIdleFace) {
+    if (Date.now() > moodUntil) setMood(IDLE_FACES[Math.floor(Math.random() * IDLE_FACES.length)], rand(1800, 3200));
+    nextIdleFace = now + rand(9000, 22000);
   }
-  ctx.globalAlpha = 1;
+  if (cfg.style === 'kawaii') drawKawaii(now, t, blink, breathe);
+  else {
+    ctx.globalAlpha = state === 'asleep' ? 0.55 : 1;
+    const cy = H / 2 + (cur.dy + breathe + gaze.y) * S;
+    for (const side of [-1, 1]) {
+      const cx = W / 2 + (side * 85 + gaze.x) * S;
+      drawEye(cx, cy, cur, side, hMul, glow, colCur);
+    }
+    ctx.globalAlpha = 1;
+  }
 
   if (state === 'asleep') drawSleep(now);
   requestAnimationFrame(frame);
@@ -377,7 +535,7 @@ function interrupt() {
   gen++; if (abortCtl) abortCtl.abort(); abortCtl = null;
   ttsQ = []; ttsBusy = false; streamDone = true;
   try { speechSynthesis.cancel(); } catch (e) {}
-  stopRec();
+  stopRec(); stopDirect();
 }
 function say(text, m = 'neutral', nf = false) {
   interrupt(); setMood(m); noFollow = nf; replyText = ''; streamDone = true; enqueue(text);
@@ -391,6 +549,7 @@ function stopRec() {
   r.onend = r.onresult = r.onerror = null; try { r.abort(); } catch (e) {}
 }
 function listen(followUp = false) {
+  if (useDirect()) { listenDirect(followUp); return; }
   if (!SR) { say("La reconnaissance vocale n'est pas disponible ici. Ouvre-moi dans Google Chrome.", 'sad', true); return; }
   interrupt(); setState('listening'); chirp(600, 1100);
   const r = new SR(); r.lang = cfg.lang; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1; rec = r;
@@ -441,7 +600,7 @@ function findWake(text) {
 }
 let hfFails = 0, hfNext = 0;
 function hfTick() {
-  if (!cfg.handsfree || !SR || hfBlocked || settingsOpen || rec || !started || document.hidden) return;
+  if (useDirect() || !cfg.handsfree || !SR || hfBlocked || settingsOpen || rec || !started || document.hidden) return;
   if (state !== 'idle' && state !== 'asleep') return;
   if (Date.now() < hfNext) return;
   const r = new SR(); r.lang = cfg.lang; r.interimResults = false; r.continuous = false; rec = r;
@@ -472,7 +631,139 @@ function hfTick() {
 }
 setInterval(hfTick, 1500);
 
-/* ---------- Claude ---------- */
+/* ---------- Écoute directe : le robot enregistre ta voix et l'IA la transcrit ---------- */
+let recState = null, micLevel = 0;
+const useDirect = () => cfg.stt === 'direct' && cfg.provider !== 'claude';
+
+function stopDirect() {
+  if (!recState) return;
+  const st = recState; recState = null; micLevel = 0;
+  try { st.proc.onaudioprocess = null; st.proc.disconnect(); st.src.disconnect(); st.zero.disconnect(); } catch (e) {}
+  st.stream.getTracks().forEach(t => t.stop());
+}
+function toWav(chunks, inRate) {
+  const len = chunks.reduce((a, c) => a + c.length, 0), data = new Float32Array(len);
+  let o = 0; for (const c of chunks) { data.set(c, o); o += c.length; }
+  const ratio = inRate / 16000, outLen = Math.floor(len / ratio), pcm = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const s0 = Math.floor(i * ratio), s1 = Math.min(len, Math.floor((i + 1) * ratio));
+    let sum = 0; for (let j = s0; j < s1; j++) sum += data[j];
+    const v = Math.max(-1, Math.min(1, sum / Math.max(1, s1 - s0)));
+    pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  const buf = new ArrayBuffer(44 + pcm.length * 2), dv = new DataView(buf);
+  const w = (p, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(p + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); dv.setUint32(4, 36 + pcm.length * 2, true); w(8, 'WAVE'); w(12, 'fmt ');
+  dv.setUint32(16, 16, true); dv.setUint16(20, 1, true); dv.setUint16(22, 1, true);
+  dv.setUint32(24, 16000, true); dv.setUint32(28, 32000, true); dv.setUint16(32, 2, true); dv.setUint16(34, 16, true);
+  w(36, 'data'); dv.setUint32(40, pcm.length * 2, true); new Int16Array(buf, 44).set(pcm);
+  return new Blob([buf], { type: 'audio/wav' });
+}
+const blobB64 = b => new Promise((ok, ko) => { const f = new FileReader(); f.onload = () => ok(String(f.result).split(',')[1]); f.onerror = ko; f.readAsDataURL(b); });
+async function openMic() {
+  return navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+}
+
+async function listenDirect(followUp) {
+  interrupt(); setState('listening'); chirp(600, 1100);
+  const myGen = gen;
+  let stream;
+  try { stream = await openMic(); }
+  catch (e) {
+    lastRecError = e.name;
+    say(e.name === 'NotAllowedError' ? "J'ai besoin du micro. Autorise-le pour Chrome dans les paramètres du téléphone."
+                                     : "Je n'arrive pas à ouvrir le micro (" + e.name + ").", 'sad', true);
+    return;
+  }
+  if (myGen !== gen || state !== 'listening') { stream.getTracks().forEach(t => t.stop()); return; }
+  ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+  if (ac.state === 'suspended') { try { await ac.resume(); } catch (e) {} }
+  const src = ac.createMediaStreamSource(stream), proc = ac.createScriptProcessor(4096, 1, 1), zero = ac.createGain();
+  zero.gain.value = 0; src.connect(proc); proc.connect(zero); zero.connect(ac.destination);
+  const st = { stream, src, proc, zero, chunks: [], t0: performance.now(), speech: false, voiceMs: 0, lastVoice: 0, floor: [], rate: ac.sampleRate };
+  recState = st;
+  let finished = false;
+  const finish = async () => {
+    if (finished) return; finished = true;
+    stopDirect();
+    if (myGen !== gen) return;
+    if (!st.speech || st.voiceMs < 250) {
+      setState('idle');
+      if (!followUp) { chirp(700, 400); showSub("Je n'ai rien entendu."); hideSubLater(2500); } else hideSubLater(500);
+      return;
+    }
+    setState('thinking'); chirp(900, 1300, .08, .05); showSub('…', true);
+    try {
+      const wav = toWav(st.chunks, st.rate);
+      const text = (await transcribe(wav)).trim();
+      if (myGen !== gen) return;
+      if (!text || /^\(?rien\)?\.?$/i.test(text)) { setState('idle'); setMood('sad', 1500); showSub("Je n'ai pas compris."); hideSubLater(2500); return; }
+      handleUser(text);
+    } catch (e) {
+      if (myGen !== gen) return;
+      say(errMsg(e.status, cfg.provider) || "Je n'arrive pas à comprendre l'audio en ce moment.", 'sad', true);
+      console.warn(e);
+    }
+  };
+  proc.onaudioprocess = e => {
+    if (recState !== st) return;
+    const d = e.inputBuffer.getChannelData(0);
+    st.chunks.push(new Float32Array(d));
+    let sum = 0; for (let i = 0; i < d.length; i++) sum += d[i] * d[i];
+    const rms = Math.sqrt(sum / d.length), now = performance.now(), dt = d.length / st.rate * 1000;
+    micLevel = rms;
+    if (now - st.t0 < 300) { st.floor.push(rms); return; }          // calibre le bruit de fond
+    const floor = st.floor.length ? st.floor.reduce((a, b) => a + b) / st.floor.length : 0.005;
+    const thr = Math.min(Math.max(0.012, floor * 2.5), 0.05);
+    if (rms > thr) { st.speech = true; st.lastVoice = now; st.voiceMs += dt; }
+    if (st.speech && now - st.lastVoice > 1300) finish();              // 1,3 s de silence = fin de phrase
+    else if (!st.speech && now - st.t0 > 7000) finish();               // personne n'a parlé
+    else if (now - st.t0 > 15000) finish();                             // 15 s maximum
+  };
+  st.stopNow = finish;
+}
+
+async function transcribe(wav) {
+  const p = cfg.provider, lang = cfg.lang.slice(0, 2);
+  if (p === 'groq') {
+    const fd = new FormData();
+    fd.append('file', wav, 'voix.wav'); fd.append('model', 'whisper-large-v3-turbo');
+    fd.append('language', lang); fd.append('response_format', 'json');
+    const r = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', { method: 'POST', headers: { Authorization: 'Bearer ' + cfg.keyGroq }, body: fd });
+    if (!r.ok) { const e = new Error('HTTP ' + r.status); e.status = r.status; try { e.detail = await r.text(); } catch (x) {} throw e; }
+    return (await r.json()).text || '';
+  }
+  const b64 = await blobB64(wav);
+  const prompt = `Transcris mot pour mot ce que dit la personne dans cet audio (langue : ${cfg.lang}). ` +
+                 `Réponds uniquement par la transcription, sans guillemets ni commentaire. S'il n'y a aucune parole, réponds exactement : (rien)`;
+  const cands = await modelCandidates('gemini');
+  let last = null;
+  for (const model of cands) {
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.keyGemini)}`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ contents: [{ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: b64 } }, { text: prompt }] }],
+                             generationConfig: { temperature: 0 } })
+    });
+    if (r.ok) {
+      const j = await r.json();
+      return (j.candidates?.[0]?.content?.parts || []).filter(x => !x.thought).map(x => x.text || '').join('');
+    }
+    last = r;
+    if (![404, 429, 500, 503, 529].includes(r.status)) break;
+  }
+  const e = new Error('HTTP ' + (last ? last.status : '?')); e.status = last && last.status;
+  try { e.detail = await last.text(); } catch (x) {}
+  throw e;
+}
+function errMsg(status, p) {
+  const L = (PROV[p] || PROV.gemini).label;
+  if (status === 400 || status === 401 || status === 403) return `Ma clé API ${L} ne fonctionne pas, vérifie-la dans les réglages.`;
+  if (status === 429) return "J'ai atteint ma limite gratuite pour le moment. Réessaie dans une minute, ou demain si c'est la limite du jour.";
+  if (status === 503 || status === 529 || status === 500) return "Les serveurs sont débordés en ce moment. Réessaie dans un instant.";
+  return '';
+}
+
+/* ---------- Conversation ---------- */
 let history = [];
 function handleUser(text) {
   const now = Date.now();
@@ -721,6 +1012,7 @@ function endTouch(e) {
   if (!started) { unlock(); return; }
   if (!tap) return;
   if (state === 'asleep') { setState('idle'); setMood('surprised', 1000); chirp(400, 900); return; }
+  if (state === 'listening' && recState && recState.stopNow) { recState.stopNow(); return; }   // toucher = j'ai fini de parler
   if (state === 'listening') { stopRec(); setState('idle'); chirp(700, 400); hideSubLater(500); return; }
   listen();   // idle, thinking ou speaking : on (ré)écoute
 }
@@ -813,8 +1105,24 @@ $('#b_diag').onclick = async () => {
   }
   cfg = keep;
 };
-$('#b_mic').onclick = () => {
+$('#b_mic').onclick = async () => {
   const out = $('#diag'); out.style.display = 'block';
+  if ($('#s_stt').value === 'direct') {
+    const lines = []; const log = t => { lines.push(t); out.textContent = lines.join('\n'); };
+    log('Test du micro : parle normalement pendant 4 secondes…');
+    let stream;
+    try { stream = await openMic(); } catch (e) { log('ERREUR ouverture du micro : ' + e.name + ' ✗'); return; }
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state === 'suspended') await ac.resume();
+    const src = ac.createMediaStreamSource(stream), an = ac.createAnalyser(); an.fftSize = 2048; src.connect(an);
+    const buf = new Float32Array(an.fftSize); let max = 0; const t0 = Date.now();
+    await new Promise(done => { const tick = () => {
+      an.getFloatTimeDomainData(buf); let s2 = 0; for (const v of buf) s2 += v * v; const rms = Math.sqrt(s2 / buf.length); max = Math.max(max, rms);
+      out.textContent = lines.join('\n') + '\nNiveau : ' + '█'.repeat(Math.min(30, Math.round(rms * 300)));
+      if (Date.now() - t0 < 4000) requestAnimationFrame(tick); else done(); }; tick(); });
+    stream.getTracks().forEach(t => t.stop()); src.disconnect();
+    log('Niveau maximum : ' + max.toFixed(3) + (max > 0.02 ? '  → le micro capte bien ta voix ✓' : '  → presque aucun son capté ✗ (micro bloqué ou utilisé par une autre app ?)'));
+    return;
+  }
   if (!SR) { out.textContent = 'Reconnaissance vocale absente : ouvre la page dans Chrome.'; return; }
   const lang = $('#s_lang').value, t0 = Date.now(), lines = [];
   const log = t => { lines.push(((Date.now() - t0) / 1000).toFixed(1) + ' s  ' + t); out.textContent = lines.join('\n'); };
