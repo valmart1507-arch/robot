@@ -104,9 +104,11 @@
     </select></label>
   <label>Reconnaissance de ta voix
     <select id="s_stt">
-      <option value="direct">Le robot enregistre et l'IA transcrit (recommandé)</option>
-      <option value="chrome">Reconnaissance vocale de Chrome</option>
+      <option value="auto">Automatique : Chrome si ça marche, sinon enregistrement (recommandé)</option>
+      <option value="direct">Le robot enregistre et l'IA transcrit</option>
+      <option value="chrome">Reconnaissance vocale de Chrome uniquement</option>
     </select></label>
+  <div class="btns"><button id="b_srfull">Test complet de la reconnaissance Chrome</button></div>
   <label class="chk"><input id="s_followUp" type="checkbox"> Conversation continue (réécoute après chaque réponse)</label>
   <label class="chk"><input id="s_handsfree" type="checkbox"> Mains libres : écoute en permanence et réagit à son nom (seulement avec la reconnaissance de Chrome)</label>
   <label class="chk"><input id="s_subtitles" type="checkbox"> Afficher les sous-titres</label>
@@ -141,7 +143,7 @@ const $ = s => document.querySelector(s);
 const DEF = {
   provider: 'gemini', keyGemini: '', modelGemini: '', keyGroq: '', modelGroq: '',
   apiKey: '', model: 'claude-haiku-5-5', name: 'Lumi', lang: 'fr-CA', voice: '',
-  stt: 'direct', style: 'kawaii', kcolor: '#ffffff', rate: 1.05, pitch: 1.3, color: '#38f6ff', orient: 'landscape',
+  stt: 'auto', srLang: '', srInterim: true, style: 'kawaii', kcolor: '#ffffff', rate: 1.05, pitch: 1.3, color: '#38f6ff', orient: 'landscape',
   followUp: true, handsfree: false, subtitles: true, clock: true, sleepMin: 5,
   persona: "Tu es un petit robot de bureau espiègle, curieux et affectueux qui vit dans un ancien téléphone. " +
            "Tu as de l'humour, tu poses parfois des questions en retour, et tu parles comme à l'oral, simplement."
@@ -552,8 +554,10 @@ function listen(followUp = false) {
   if (useDirect()) { listenDirect(followUp); return; }
   if (!SR) { say("La reconnaissance vocale n'est pas disponible ici. Ouvre-moi dans Google Chrome.", 'sad', true); return; }
   interrupt(); setState('listening'); chirp(600, 1100);
-  const r = new SR(); r.lang = cfg.lang; r.interimResults = true; r.continuous = false; r.maxAlternatives = 1; rec = r;
-  let txt = ''; lastRecError = '';
+  const r = new SR(); r.lang = cfg.srLang || cfg.lang; r.interimResults = cfg.srInterim !== false; r.continuous = false; r.maxAlternatives = 3; rec = r;
+  let txt = '', spoke = false; lastRecError = '';
+  r.onspeechstart = () => { spoke = true; };
+  r.onnomatch = () => { lastRecError = lastRecError || 'nomatch'; };
   r.onresult = e => { txt = Array.from(e.results).map(x => x[0].transcript).join(''); showSub('« ' + txt + ' »', true); };
   r.onerror = e => {
     lastRecError = e.error;
@@ -569,8 +573,15 @@ function listen(followUp = false) {
   r.onend = () => {
     if (rec !== r) return; rec = null;
     const t = txt.trim();
-    if (t) handleUser(t);
-    else if (state === 'listening') {
+    if (t) { markSR(true); handleUser(t); return; }
+    if (spoke || lastRecError === 'nomatch') {            // il t'a entendu mais n'a rien transcrit
+      markSR(false);
+      if (srBroken && useDirect()) {
+        showSub("La reconnaissance de Chrome ne marche pas sur ce téléphone : je passe à l'enregistrement direct."); hideSubLater(4000);
+        setState('idle'); setTimeout(() => listenDirect(false), 600); return;
+      }
+    }
+    if (state === 'listening') {
       setState('idle');
       if (!followUp) { chirp(700, 400); showSub("Je n'ai rien entendu" + (lastRecError ? ' (' + lastRecError + ')' : '') + '.'); hideSubLater(3000); }
       else hideSubLater(500);
@@ -633,7 +644,15 @@ setInterval(hfTick, 1500);
 
 /* ---------- Écoute directe : le robot enregistre ta voix et l'IA la transcrit ---------- */
 let recState = null, micLevel = 0;
-const useDirect = () => cfg.stt === 'direct' && cfg.provider !== 'claude';
+let srBroken = false, srFails = 0;
+try { srBroken = localStorage.getItem('lumi-sr-broken') === '1'; } catch (e) {}
+function markSR(ok) {
+  if (ok) { srFails = 0; return; }
+  if (cfg.stt !== 'auto' || ++srFails < 2) return;
+  srBroken = true; try { localStorage.setItem('lumi-sr-broken', '1'); } catch (e) {}
+}
+const useDirect = () => cfg.provider !== 'claude' &&
+  (cfg.stt === 'direct' || (cfg.stt === 'auto' && (srBroken || !SR)));
 
 function stopDirect() {
   if (!recState) return;
@@ -1182,6 +1201,46 @@ $('#b_mic').onclick = async () => {
   r.onerror = e => log('ERREUR : ' + e.error + (e.message ? ' – ' + e.message : ''));
   r.onend = () => log('fin du test');
   try { r.start(); } catch (e) { log('impossible de démarrer : ' + e.message); }
+};
+$('#b_srfull').onclick = async () => {
+  const out = $('#diag'); out.style.display = 'block';
+  if (!SR) { out.textContent = 'Reconnaissance vocale absente : ouvre la page dans Chrome.'; return; }
+  stopRec();
+  const base = $('#s_lang').value, lines = [];
+  const log = t => { lines.push(t); out.textContent = lines.join('\n'); };
+  const combos = [];
+  for (const lang of [base, 'fr-FR', 'fr', '']) for (const interim of [true, false])
+    if (!combos.some(c => c.lang === lang && c.interim === interim)) combos.push({ lang, interim });
+  log('Test complet : à chaque bip, dis « Bonjour, comment ça va ».');
+  let found = null;
+  for (let i = 0; i < combos.length && !found; i++) {
+    const c = combos[i];
+    const res = await new Promise(done => {
+      const r = new SR(); r.lang = c.lang; r.interimResults = c.interim; r.continuous = false; r.maxAlternatives = 3;
+      let txt = '', err = '', heard = false;
+      r.onspeechstart = () => { heard = true; };
+      r.onresult = e => { txt = Array.from(e.results).map(x => x[0].transcript).join(''); };
+      r.onnomatch = () => { err = err || 'nomatch'; };
+      r.onerror = e => { err = e.error; };
+      r.onend = () => done({ txt, err, heard });
+      chirp(600, 1100);
+      setTimeout(() => { try { r.start(); } catch (e) { done({ txt: '', err: e.message, heard: false }); } }, 250);
+    });
+    log(`Essai ${i + 1}/${combos.length} (langue « ${c.lang || 'par défaut'} », ${c.interim ? 'mots en direct' : 'phrase entière'}) : ` +
+        (res.txt ? '« ' + res.txt + ' » ✓' : (res.err || (res.heard ? 'entendu mais pas compris' : 'rien entendu')) + ' ✗'));
+    if (res.txt) found = c;
+    await new Promise(r => setTimeout(r, 400));
+  }
+  if (found) {
+    cfg.srLang = found.lang === base ? '' : found.lang; cfg.srInterim = found.interim;
+    srBroken = false; srFails = 0; try { localStorage.removeItem('lumi-sr-broken'); } catch (e) {}
+    saveCfg();
+    log('\n✓ Réglage qui fonctionne trouvé et enregistré. La reconnaissance de Chrome sera utilisée.');
+  } else {
+    srBroken = true; try { localStorage.setItem('lumi-sr-broken', '1'); } catch (e) {}
+    log("\n✗ Aucun réglage ne fonctionne : le service vocal de ce téléphone ne transcrit pas pour Chrome. " +
+        "En mode Automatique, le robot utilisera l'enregistrement direct sur ce téléphone.");
+  }
 };
 $('#b_forget').onclick = () => { history = []; $('#b_forget').textContent = 'Conversation oubliée ✓'; setTimeout(() => $('#b_forget').textContent = 'Oublier la conversation', 1500); };
 </script>
