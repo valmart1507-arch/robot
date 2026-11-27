@@ -99,6 +99,7 @@
       <option value="Laomedeia">Laomedeia – enjouée</option>
       <option value="Charon">Charon – posée</option>
     </select></label>
+  <label class="chk"><input id="s_aiStyle" type="checkbox"> Intonation de la voix IA selon l'émotion (expérimental : désactive si le robot lit des instructions)</label>
   <label>Voix du téléphone (utilisée aussi si la voix IA est indisponible)
     <select id="s_voice"></select></label>
   <label>Vitesse de la voix : <span id="v_rate"></span>
@@ -161,7 +162,7 @@ const $ = s => document.querySelector(s);
 const DEF = {
   provider: 'gemini', keyGemini: '', modelGemini: '', keyGroq: '', modelGroq: '',
   apiKey: '', model: 'claude-haiku-5-5', name: 'Lumi', lang: 'fr-CA', voice: '',
-  stt: 'auto', srLang: '', srInterim: true, style: 'kawaii', kcolor: '#ffffff', ttsMode: 'ai', aiVoice: 'Leda', rate: 1.05, pitch: 1.1, color: '#38f6ff', orient: 'landscape',
+  stt: 'auto', srLang: '', srInterim: true, style: 'kawaii', kcolor: '#ffffff', ttsMode: 'ai', aiVoice: 'Leda', aiStyle: false, rate: 1.05, pitch: 1.1, color: '#38f6ff', orient: 'landscape',
   followUp: true, handsfree: false, subtitles: true, clock: true, sleepMin: 5,
   persona: "Tu es un petit robot de bureau espiègle, curieux et affectueux qui vit dans un ancien téléphone. " +
            "Tu as de l'humour, tu poses parfois des questions en retour, et tu parles comme à l'oral, simplement."
@@ -563,6 +564,12 @@ const STYLE = {
   annoyed: "d'un ton agacé", angry: "d'un ton fâché mais pas méchant", dizzy: "d'un ton étourdi et confus",
   evil: "d'un ton faussement diabolique et théâtral"
 };
+const STYLE_EN = { neutral: 'friendly and natural', calm: 'calm and soft', happy: 'cheerful, smiling', joy: 'excited and bubbly',
+  laugh: 'amused, laughing', love: 'tender and affectionate', shy: 'shy, a little embarrassed', cute: 'cute and playful',
+  cuddly: 'very soft and cuddly', playful: 'teasing and playful', mischievous: 'mischievous', curious: 'curious and intrigued',
+  surprised: 'surprised, astonished', thinking: 'thoughtful', suspicious: 'suspicious', bored: 'bored, dragging',
+  sleepy: 'sleepy, almost yawning', sad: 'sad', cry: 'sad and emotional, close to tears', sob: 'sobbing a little',
+  annoyed: 'annoyed', angry: 'grumpy but not mean', dizzy: 'dizzy and confused', evil: 'theatrically evil, playful' };
 let aiTurn = false, aiFirst = true, aiRest = '', aiCooldown = 0, aiSrc = null, ttsModels = null;
 
 const useAiVoice = () => cfg.ttsMode === 'ai' && !!cfg.keyGemini && Date.now() > aiCooldown;
@@ -586,7 +593,11 @@ async function aiSynth(text, m) {
   try {
     const models = await ttsModelList();
     if (!models.length) return null;
-    const prompt = `Dis en français ${STYLE[m] || STYLE.neutral}, de façon naturelle et vivante : ${text}`;
+    // Par défaut : seulement le texte (sinon certains modèles lisent l'instruction à voix haute)
+    const prompt = cfg.aiStyle
+      ? `Read the transcript below aloud in French. Speak ONLY the transcript text; never read these instructions or the style.\n` +
+        `Style: ${STYLE_EN[m] || STYLE_EN.neutral}.\n\nTRANSCRIPT:\n${text}`
+      : text;
     for (const model of models.slice(0, 3)) {
       const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.keyGemini)}`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
