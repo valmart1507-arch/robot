@@ -695,6 +695,7 @@ async function listenDirect(followUp) {
     setState('thinking'); chirp(900, 1300, .08, .05); showSub('…', true);
     try {
       const wav = toWav(st.chunks, st.rate);
+      if (cfg.provider === 'gemini') { const b64 = await blobB64(wav); if (myGen !== gen) return; handleAudio(b64); return; }
       const text = (await transcribe(wav)).trim();
       if (myGen !== gen) return;
       if (!text || /^\(?rien\)?\.?$/i.test(text)) { setState('idle'); setMood('sad', 1500); showSub("Je n'ai pas compris."); hideSubLater(2500); return; }
@@ -716,7 +717,7 @@ async function listenDirect(followUp) {
     const floor = st.floor.length ? st.floor.reduce((a, b) => a + b) / st.floor.length : 0.005;
     const thr = Math.min(Math.max(0.012, floor * 2.5), 0.05);
     if (rms > thr) { st.speech = true; st.lastVoice = now; st.voiceMs += dt; }
-    if (st.speech && now - st.lastVoice > 1300) finish();              // 1,3 s de silence = fin de phrase
+    if (st.speech && now - st.lastVoice > 900) finish();               // 0,9 s de silence = fin de phrase
     else if (!st.speech && now - st.t0 > 7000) finish();               // personne n'a parlé
     else if (now - st.t0 > 15000) finish();                             // 15 s maximum
   };
@@ -765,6 +766,14 @@ function errMsg(status, p) {
 
 /* ---------- Conversation ---------- */
 let history = [];
+function handleAudio(b64) {
+  const now = Date.now();
+  if (now - lastTalk > 15 * 60000) history = [];
+  lastTalk = lastAct = now;
+  while (history.length > 20 || (history.length && history[0].role !== 'user')) history.shift();
+  setState('thinking');
+  askAI(b64);
+}
 function handleUser(text) {
   const now = Date.now();
   if (now - lastTalk > 15 * 60000) history = [];       // nouvelle conversation après 15 min de silence
@@ -832,12 +841,17 @@ async function modelCandidates(p) {
   return autoList[p].slice(0, 5);
 }
 // Ouvre la réponse en flux ; si un modèle est surchargé ou épuisé, essaie le suivant
-async function openStream(p, sys, signal) {
+const noThink = {};   // modèles qui refusent le réglage de réflexion
+async function openStream(p, sys, signal, audio) {
   const cands = await modelCandidates(p);
   let last = null;
   for (const model of cands) {
-    const rq = buildRequest(p, model, sys);
-    const res = await fetch(rq.url, { method: 'POST', signal, headers: rq.headers, body: JSON.stringify(rq.body) });
+    let rq = buildRequest(p, model, sys, audio);
+    let res = await fetch(rq.url, { method: 'POST', signal, headers: rq.headers, body: JSON.stringify(rq.body) });
+    if (res.status === 400 && p === 'gemini' && !noThink[model]) {      // réglage de réflexion refusé : on réessaie sans
+      noThink[model] = true; rq = buildRequest(p, model, sys, audio);
+      res = await fetch(rq.url, { method: 'POST', signal, headers: rq.headers, body: JSON.stringify(rq.body) });
+    }
     if (res.ok) {
       if (autoList[p] && autoList[p][0] !== model) autoList[p] = [model, ...autoList[p].filter(m => m !== model)];
       return { res, model };
@@ -848,14 +862,27 @@ async function openStream(p, sys, signal) {
   }
   return last;
 }
-function buildRequest(p, model, sys) {
-  if (p === 'gemini') return {
-    url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(cfg.keyGemini)}`,
-    headers: { 'content-type': 'application/json' },
-    body: { systemInstruction: { parts: [{ text: sys }] },
-            contents: history.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] })),
-            generationConfig: { maxOutputTokens: 1500, temperature: 0.9 } }
-  };
+function geminiThinking(model) {   // réflexion minimale = réponse plus rapide
+  if (noThink[model]) return undefined;
+  if (/gemini-2\.5/.test(model)) return /pro/.test(model) ? undefined : { thinkingBudget: 0 };
+  if (/gemini-[3-9]/.test(model)) return { thinkingLevel: /pro/.test(model) ? 'low' : 'minimal' };
+  return undefined;
+}
+const AUDIO_HINT = "Ce dernier message est un enregistrement de la voix de la personne. Commence ta réponse par la transcription " +
+  "exacte de ce qu'elle a dit, entre « et », puis l'étiquette d'émotion et ta réponse. Exemple : « Quelle heure est-il ? » [neutral] Il est 15 h. " +
+  "S'il n'y a aucune parole compréhensible, réponds seulement : « (rien) »";
+function buildRequest(p, model, sys, audio) {
+  if (p === 'gemini') {
+    const contents = history.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
+    if (audio) contents.push({ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: audio } }, { text: AUDIO_HINT }] });
+    const gc = { maxOutputTokens: 1500, temperature: 0.9 };
+    const th = geminiThinking(model); if (th) gc.thinkingConfig = th;
+    return {
+      url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(cfg.keyGemini)}`,
+      headers: { 'content-type': 'application/json' },
+      body: { systemInstruction: { parts: [{ text: sys }] }, contents, generationConfig: gc }
+    };
+  }
   if (p === 'groq') return {
     url: 'https://api.groq.com/openai/v1/chat/completions',
     headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + cfg.keyGroq },
@@ -880,7 +907,7 @@ function extractDelta(p, d) {   // renvoie le texte d'un événement SSE
   return d.type === 'content_block_delta' && d.delta?.type === 'text_delta' ? d.delta.text : '';
 }
 
-async function askAI() {
+async function askAI(audio) {
   const p = PROV[cfg.provider] ? cfg.provider : 'gemini';
   if (!PROV[p].key()) {
     fail(`Il me faut une clé API ${PROV[p].label} pour réfléchir. Tu peux en créer une gratuitement sur ${PROV[p].site}, puis l'entrer dans les réglages.`);
@@ -893,7 +920,7 @@ async function askAI() {
     `\nDate et heure actuelles : ${new Date().toLocaleString(cfg.lang, { dateStyle: 'full', timeStyle: 'short' })}.`;
   let res, model;
   try {
-    ({ res, model } = await openStream(p, sys, abortCtl.signal));
+    ({ res, model } = await openStream(p, sys, abortCtl.signal, audio));
     if (myGen !== gen) return;
   } catch (e) {
     if (e.name === 'AbortError' || myGen !== gen) return;
@@ -912,9 +939,22 @@ async function askAI() {
     if (myGen === gen) fail(msg, detail); return;
   }
   const reader = res.body.getReader(), dec = new TextDecoder();
-  let buf = '', full = '', head = '', tagDone = false, speakBuf = '';
+  let buf = '', full = '', head = '', tagDone = false, speakBuf = '', spoke = false;
+  let wantTr = !!audio, trBuf = '', heardNothing = false;
   const onText = t => {
-    if (!t) return;
+    if (!t || heardNothing) return;
+    if (wantTr) {                       // extrait la transcription « … » au début de la réponse
+      trBuf += t;
+      const m = trBuf.match(/^\s*«\s*([\s\S]*?)\s*»\s*/);
+      if (m) {
+        wantTr = false; t = trBuf.slice(m[0].length);
+        const said = m[1].trim();
+        if (!said || /^\(?rien\)?\.?$/i.test(said)) { heardNothing = true; return; }
+        history.push({ role: 'user', content: said }); showSub('« ' + said + ' »', true);
+      } else if (trBuf.length > 500 || !/^\s*«/.test(trBuf)) { wantTr = false; t = trBuf; }
+      else return;
+      if (!t) return;
+    }
     if (!tagDone) {
       head += t;
       const m = head.match(/^\s*\[([a-zA-Zéè]+)\]\s*/);
@@ -925,7 +965,9 @@ async function askAI() {
     }
     full += t; speakBuf += t;
     let m;
-    while ((m = speakBuf.match(/^([\s\S]*?[.!?…])\s+/))) { enqueue(m[1]); speakBuf = speakBuf.slice(m[0].length); }
+    while ((m = speakBuf.match(/^([\s\S]*?[.!?…])\s+/))) { enqueue(m[1]); spoke = true; speakBuf = speakBuf.slice(m[0].length); }
+    // commence à parler plus tôt : coupe la toute première phrase à une virgule si elle est longue
+    if (!spoke && (m = speakBuf.match(/^([\s\S]{25,}?[,;:])\s+/))) { enqueue(m[1]); spoke = true; speakBuf = speakBuf.slice(m[0].length); }
   };
   try {
     while (true) {
@@ -949,9 +991,15 @@ async function askAI() {
     if (e.name === 'AbortError' || myGen !== gen) return;
     if (!full) { fail("Ma réponse s'est perdue en route, désolé.", e); return; }
   }
+  if (heardNothing) {
+    streamDone = true; abortCtl = null; setState('idle'); setMood('sad', 1500);
+    showSub("Je n'ai pas compris."); hideSubLater(2500); return;
+  }
+  if (wantTr && trBuf) { full += trBuf; speakBuf += trBuf; }
   if (!tagDone && head) { full += head; speakBuf += head; }
   if (speakBuf.trim()) enqueue(speakBuf);
   const clean = cleanForSpeech(full);
+  if (audio && (!history.length || history[history.length - 1].role !== 'user')) history.push({ role: 'user', content: '(message vocal)' });
   if (clean) history.push({ role: 'assistant', content: clean });
   else if (history.length && history[history.length - 1].role === 'user') history.pop();
   streamDone = true; abortCtl = null; pump();
