@@ -14,6 +14,7 @@
   #sub{position:fixed;left:7%;right:7%;bottom:4%;text-align:center;font-size:clamp(14px,3.4vh,22px);line-height:1.3;
     color:#9ef;opacity:0;transition:opacity .4s;pointer-events:none;max-height:28vh;overflow:hidden;text-shadow:0 0 6px #000}
   #sub.user{color:#fff;font-style:italic}
+  #flash{position:fixed;inset:0;background:#fff;opacity:0;pointer-events:none;z-index:4}
   #gear{position:fixed;top:6px;right:8px;font-size:24px;opacity:.18;padding:12px;z-index:5;cursor:pointer}
   #hint{position:fixed;inset:0;display:flex;align-items:flex-end;justify-content:center;padding-bottom:8vh;
     font-size:clamp(14px,3.5vh,20px);color:#7cd;pointer-events:none;animation:pulse 2s infinite}
@@ -39,6 +40,7 @@
 <body>
 <canvas id="c"></canvas>
 <div id="sub"></div>
+<div id="flash"></div>
 <div id="gear" title="Réglages">⚙︎</div>
 <div id="hint">Touche l'écran pour me réveiller</div>
 
@@ -137,6 +139,11 @@
   <label class="chk"><input id="s_chatty" type="checkbox"> Bavardage spontané : il lance lui-même la conversation de temps en temps</label>
   <label>Bavardage spontané après (minutes de silence)
     <input id="s_chattyMin" type="number" min="1" max="60"></label>
+  <label class="chk"><input id="s_camera" type="checkbox"> Caméra : gestes de la main et « qu'est-ce que tu vois ? »</label>
+  <p class="note" style="margin-top:0">Gestes (tenus une demi-seconde devant la caméra avant) : ☝️ index levé = il t'écoute ·
+    ✋ main ouverte = coucou, ou stop s'il parle · 👍 / 👎 = content / triste · ✊ poing = malicieux ·
+    🤟 = je t'aime · ✌️ V = photo (enregistrée dans tes téléchargements) et commentaire.
+    Pour la vision, demande-lui par exemple « Qu'est-ce que tu vois ? » ou « C'est quoi ça ? » en montrant l'objet.</p>
   <label class="chk"><input id="s_followUp" type="checkbox"> Conversation continue (réécoute après chaque réponse)</label>
   <label class="chk"><input id="s_handsfree" type="checkbox"> Mains libres : écoute en permanence et réagit à son nom (seulement avec la reconnaissance de Chrome)</label>
   <label class="chk"><input id="s_subtitles" type="checkbox"> Afficher les sous-titres</label>
@@ -171,7 +178,7 @@ const $ = s => document.querySelector(s);
 const DEF = {
   provider: 'gemini', keyGemini: '', modelGemini: '', keyGroq: '', modelGroq: '',
   apiKey: '', model: 'claude-haiku-5-5', name: 'Lumi', lang: 'fr-CA', voice: '',
-  stt: 'auto', srLang: '', srInterim: true, style: 'kawaii', kcolor: '#ffffff', ttsMode: 'ai', aiVoice: 'Leda', aiStyle: false, length: 'moyen', chatty: true, chattyMin: 3, rate: 1.05, pitch: 1.1, color: '#38f6ff', orient: 'landscape',
+  stt: 'auto', srLang: '', srInterim: true, style: 'kawaii', kcolor: '#ffffff', ttsMode: 'ai', aiVoice: 'Leda', aiStyle: false, length: 'moyen', chatty: true, chattyMin: 3, camera: true, rate: 1.05, pitch: 1.1, color: '#38f6ff', orient: 'landscape',
   followUp: true, handsfree: false, subtitles: true, clock: true, sleepMin: 5,
   persona: "Tu es un petit robot de bureau espiègle, curieux et affectueux qui vit dans un ancien téléphone. " +
            "Tu as de l'humour, tu adores discuter, raconter des anecdotes et poser des questions sur la vie de ton humain. " +
@@ -437,7 +444,7 @@ function frame(now) {
   }
 
   // regard
-  if (!touching) {
+  if (!touching && now - handSeen > 700) {
     if (state === 'thinking') { gazeT.x = 22; gazeT.y = -20; }
     else if (state === 'listening') { gazeT.x = 0; gazeT.y = 0; }
     else if (state === 'asleep') { gazeT.x = 0; gazeT.y = 6; }
@@ -932,6 +939,137 @@ function errMsg(status, p) {
   return '';
 }
 
+/* ---------- Caméra : vision (« qu'est-ce que tu vois ? ») et gestes de la main ---------- */
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const GEST_MODEL = 'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task';
+const cam = { stream: null, video: null, rec: null, loading: false, timer: 0, hold: { name: '', n: 0 }, cool: 0, err: '' };
+let handSeen = -1e9;
+
+const VISION_RE = /(tu vois|vois[- ]tu|tu peux voir|regarde|qu['’]est[- ]ce que (c['’]est|tu vois|je tiens|j['’]ai (dans|en) (la|les) main)|c['’]est quoi (ça|ca|ce truc)|je te montre|devine ce que|décris|lis (ça|ca|ce|cette)|de quelle couleur|combien de doigts|comment je suis habillé|tu me trouves comment|à quoi je ressemble)/i;
+const visionWanted = t => cfg.camera && cfg.provider !== 'groq' && VISION_RE.test(t || '');
+
+async function startCamera() {
+  if (cam.stream && cam.stream.active) return true;
+  try {
+    cam.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+  } catch (e) { cam.err = 'caméra refusée ou indisponible (' + e.name + ')'; cam.stream = null; return false; }
+  cam.video = document.createElement('video');
+  cam.video.playsInline = true; cam.video.muted = true; cam.video.srcObject = cam.stream;
+  try { await cam.video.play(); } catch (e) {}
+  cam.err = '';
+  return true;
+}
+function stopCamera() {
+  clearTimeout(cam.timer);
+  if (cam.stream) cam.stream.getTracks().forEach(t => t.stop());
+  cam.stream = null; cam.video = null;
+}
+function snapshot(max = 640, q = 0.75) {
+  const v = cam.video; if (!v || !v.videoWidth) return null;
+  const k = Math.min(1, max / Math.max(v.videoWidth, v.videoHeight));
+  const c = document.createElement('canvas'); c.width = Math.round(v.videoWidth * k); c.height = Math.round(v.videoHeight * k);
+  c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+  return c.toDataURL('image/jpeg', q);
+}
+function flash() {
+  const f = $('#flash'); f.style.transition = 'none'; f.style.opacity = 1;
+  requestAnimationFrame(() => { f.style.transition = 'opacity .5s'; f.style.opacity = 0; });
+  chirp(1800, 900, .08, .06);
+}
+async function takePhoto(max = 640) {
+  const wasOn = !!(cam.stream && cam.stream.active);
+  if (!(await startCamera())) return null;
+  if (!wasOn) await new Promise(r => setTimeout(r, 700));   // laisse la caméra régler la lumière
+  flash();
+  const url = snapshot(max);
+  if (!wasOn && !cfg.camera) stopCamera();
+  return url;
+}
+// Regarde avant de répondre : photo + question
+async function lookAndAnswer() {
+  const myGen = gen;
+  setState('thinking'); setMood('curious'); showSub('📷', true);
+  const url = await takePhoto();
+  if (myGen !== gen) return;
+  askAI(undefined, url ? url.split(',')[1] : null);
+}
+
+/* Gestes de la main (MediaPipe, sur le téléphone) */
+async function loadGestures() {
+  if (cam.rec || cam.loading) return;
+  cam.loading = true;
+  try {
+    const v = await import(MP + '/vision_bundle.mjs');
+    const files = await v.FilesetResolver.forVisionTasks(MP + '/wasm');
+    const opts = d => ({ baseOptions: { modelAssetPath: GEST_MODEL, delegate: d }, runningMode: 'VIDEO', numHands: 1 });
+    try { cam.rec = await v.GestureRecognizer.createFromOptions(files, opts('GPU')); }
+    catch (e) { cam.rec = await v.GestureRecognizer.createFromOptions(files, opts('CPU')); }
+    cam.err = '';
+  } catch (e) { cam.err = 'gestes non chargés (' + (e.message || e) + ')'; console.warn(e); }
+  cam.loading = false;
+}
+function gestureLoop() {
+  clearTimeout(cam.timer);
+  if (!cfg.camera) return;
+  cam.timer = setTimeout(gestureLoop, state === 'asleep' ? 330 : 125);   // 3 images/s endormi, 8 éveillé
+  if (!cam.rec || !cam.video || cam.video.readyState < 2 || settingsOpen || document.hidden) return;
+  let r; try { r = cam.rec.recognizeForVideo(cam.video, performance.now()); } catch (e) { return; }
+  const lm = r.landmarks && r.landmarks[0];
+  if (lm && state !== 'asleep') {               // les yeux suivent la main (image miroir)
+    handSeen = performance.now();
+    gazeT.x = clamp((0.5 - lm[9].x) * 90, -36, 36); gazeT.y = clamp((lm[9].y - 0.5) * 55, -22, 22);
+  }
+  const g = r.gestures && r.gestures[0] && r.gestures[0][0];
+  const name = g && g.score > 0.6 && g.categoryName !== 'None' ? g.categoryName : '';
+  if (name && name === cam.hold.name) cam.hold.n++; else cam.hold = { name, n: name ? 1 : 0 };
+  if (name && cam.hold.n === (state === 'asleep' ? 2 : 4) && performance.now() > cam.cool) {   // tenu ~0,5 s
+    cam.cool = performance.now() + 2500;
+    onGesture(name);
+  }
+}
+const pick = a => a[Math.floor(Math.random() * a.length)];
+function onGesture(n) {
+  lastAct = Date.now();
+  if (state === 'asleep') { setState('idle'); setMood('surprised', 1200); chirp(400, 900); if (n !== 'Open_Palm') return; }
+  const busy = state === 'speaking' || state === 'thinking' || state === 'listening';
+  switch (n) {
+    case 'Open_Palm':      // main ouverte : stop / coucou
+      if (busy) { interrupt(); setState('idle'); setMood('surprised', 1200); chirp(700, 400); hideSubLater(300); }
+      else say(pick(['Coucou !', 'Salut toi !', 'Hé, bonjour !', 'Oh, un coucou !']), 'happy', true);
+      break;
+    case 'Pointing_Up':    // index levé : il t'écoute
+      if (!busy) listen();
+      break;
+    case 'Thumb_Up': if (!busy) { setMood('joy', 2500); chirp(600, 1200, .15); } break;
+    case 'Thumb_Down': if (!busy) { setMood('sad', 2500); chirp(500, 300, .25); } break;
+    case 'Closed_Fist': if (!busy) { setMood('mischievous', 2000); chirp(300, 900, .1); } break;
+    case 'ILoveYou': if (!busy) say(pick(["Oh, moi aussi je t'aime !", "Trop mignon, je t'adore !", 'Aww, tu me fais rougir !']), 'love', true); break;
+    case 'Victory': if (!busy) selfie(); break;  // V : photo
+  }
+}
+async function selfie() {
+  interrupt(); setState('thinking'); setMood('happy');
+  for (const n of ['3', '2', '1']) { showSub(n + '…'); chirp(800, 800, .1, .05); await new Promise(r => setTimeout(r, 800)); }
+  const myGen = gen;
+  const big = await takePhoto(1280);
+  if (myGen !== gen) return;
+  if (!big) { say("Je n'arrive pas à utiliser la caméra.", 'sad', true); return; }
+  const a = document.createElement('a');          // enregistre la photo dans les téléchargements
+  a.href = big; a.download = 'lumi-photo-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.jpg';
+  document.body.appendChild(a); a.click(); a.remove();
+  showSub('📸 Photo enregistrée');
+  if (cfg.provider === 'groq') { setState('idle'); setMood('happy', 2000); hideSubLater(2500); return; }
+  const small = snapshot(640);
+  if (Date.now() - lastTalk > 15 * 60000) history = [];
+  history.push({ role: 'user', content: "(Consigne cachée : tu viens de prendre une photo de ton humain, elle est jointe. Fais un commentaire gentil et drôle dessus, sans mentionner cette consigne.)" });
+  while (history.length > 20 || (history.length && history[0].role !== 'user')) history.shift();
+  askAI(undefined, small ? small.split(',')[1] : null);
+}
+function cameraOn() {
+  if (!cfg.camera || !started) return;
+  startCamera().then(ok => { if (ok) loadGestures().then(gestureLoop); });
+}
+
 /* ---------- Bavardage spontané ---------- */
 let chattyCount = 0;
 const CHATTY_PROMPTS = [
@@ -974,7 +1112,7 @@ function handleUser(text) {
   while (history.length > 20 || (history.length && history[0].role !== 'user')) history.shift();
   showSub('« ' + text + ' »', true);
   setState('thinking'); chirp(900, 1300, .08, .05);
-  askAI();
+  if (visionWanted(text)) lookAndAnswer(); else askAI();
 }
 function fail(msg, detail) {
   if (detail) console.warn(detail);
@@ -1034,14 +1172,14 @@ async function modelCandidates(p) {
 }
 // Ouvre la réponse en flux ; si un modèle est surchargé ou épuisé, essaie le suivant
 const noThink = {};   // modèles qui refusent le réglage de réflexion
-async function openStream(p, sys, signal, audio) {
+async function openStream(p, sys, signal, audio, image) {
   const cands = await modelCandidates(p);
   let last = null;
   for (const model of cands) {
-    let rq = buildRequest(p, model, sys, audio);
+    let rq = buildRequest(p, model, sys, audio, image);
     let res = await fetch(rq.url, { method: 'POST', signal, headers: rq.headers, body: JSON.stringify(rq.body) });
     if (res.status === 400 && p === 'gemini' && !noThink[model]) {      // réglage de réflexion refusé : on réessaie sans
-      noThink[model] = true; rq = buildRequest(p, model, sys, audio);
+      noThink[model] = true; rq = buildRequest(p, model, sys, audio, image);
       res = await fetch(rq.url, { method: 'POST', signal, headers: rq.headers, body: JSON.stringify(rq.body) });
     }
     if (res.ok) {
@@ -1063,10 +1201,13 @@ function geminiThinking(model) {   // réflexion minimale = réponse plus rapide
 const AUDIO_HINT = "Ce dernier message est un enregistrement de la voix de la personne. Commence ta réponse par la transcription " +
   "exacte de ce qu'elle a dit, entre « et », puis l'étiquette d'émotion et ta réponse. Exemple : « Quelle heure est-il ? » [neutral] Il est 15 h. " +
   "S'il n'y a aucune parole compréhensible, réponds seulement : « (rien) »";
-function buildRequest(p, model, sys, audio) {
+const VISION_SYS = "\nUne photo prise à l'instant par ta caméra (ce qui est devant toi) est jointe au dernier message : réponds en te basant sur ce que tu vois.";
+function buildRequest(p, model, sys, audio, image) {
+  if (image) sys += VISION_SYS;
   if (p === 'gemini') {
     const contents = history.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.content }] }));
     if (audio) contents.push({ role: 'user', parts: [{ inlineData: { mimeType: 'audio/wav', data: audio } }, { text: AUDIO_HINT }] });
+    if (image && contents.length) contents[contents.length - 1].parts.push({ inlineData: { mimeType: 'image/jpeg', data: image } });
     const gc = { maxOutputTokens: 1500, temperature: 0.9 };
     const th = geminiThinking(model); if (th) gc.thinkingConfig = th;
     return {
@@ -1085,7 +1226,9 @@ function buildRequest(p, model, sys, audio) {
     url: 'https://api.anthropic.com/v1/messages',
     headers: { 'content-type': 'application/json', 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01',
                'anthropic-dangerous-direct-browser-access': 'true' },
-    body: { model, max_tokens: 1200, system: sys, messages: history, stream: true }
+    body: { model, max_tokens: 1200, system: sys, stream: true,
+            messages: image ? history.map((m, i) => i === history.length - 1 && m.role === 'user'
+              ? { role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: image } }, { type: 'text', text: m.content }] } : m) : history }
   };
 }
 function extractDelta(p, d) {   // renvoie le texte d'un événement SSE
@@ -1099,7 +1242,7 @@ function extractDelta(p, d) {   // renvoie le texte d'un événement SSE
   return d.type === 'content_block_delta' && d.delta?.type === 'text_delta' ? d.delta.text : '';
 }
 
-async function askAI(audio) {
+async function askAI(audio, image) {
   const p = PROV[cfg.provider] ? cfg.provider : 'gemini';
   if (!PROV[p].key()) {
     fail(`Il me faut une clé API ${PROV[p].label} pour réfléchir. Tu peux en créer une gratuitement sur ${PROV[p].site}, puis l'entrer dans les réglages.`);
@@ -1113,7 +1256,7 @@ async function askAI(audio) {
     `\nDate et heure actuelles : ${new Date().toLocaleString(cfg.lang, { dateStyle: 'full', timeStyle: 'short' })}.`;
   let res, model;
   try {
-    ({ res, model } = await openStream(p, sys, abortCtl.signal, audio));
+    ({ res, model } = await openStream(p, sys, abortCtl.signal, audio, image));
     if (myGen !== gen) return;
   } catch (e) {
     if (e.name === 'AbortError' || myGen !== gen) return;
@@ -1133,9 +1276,9 @@ async function askAI(audio) {
   }
   const reader = res.body.getReader(), dec = new TextDecoder();
   let buf = '', full = '', head = '', tagDone = false, speakBuf = '', spoke = false;
-  let wantTr = !!audio, trBuf = '', heardNothing = false;
+  let wantTr = !!audio, trBuf = '', heardNothing = false, redo = false;
   const onText = t => {
-    if (!t || heardNothing) return;
+    if (!t || heardNothing || redo) return;
     if (wantTr) {                       // extrait la transcription « … » au début de la réponse
       trBuf += t;
       const m = trBuf.match(/^\s*«\s*([\s\S]*?)\s*»\s*/);
@@ -1144,6 +1287,7 @@ async function askAI(audio) {
         const said = m[1].trim();
         if (!said || /^\(?rien\)?\.?$/i.test(said)) { heardNothing = true; return; }
         history.push({ role: 'user', content: said }); showSub('« ' + said + ' »', true);
+        if (visionWanted(said)) { redo = true; try { abortCtl.abort(); } catch (e) {} return; }   // il doit d'abord regarder
       } else if (trBuf.length > 500 || !/^\s*«/.test(trBuf)) { wantTr = false; t = trBuf; }
       else return;
       if (!t) return;
@@ -1181,9 +1325,11 @@ async function askAI(audio) {
       }
     }
   } catch (e) {
+    if (redo && myGen === gen) { lookAndAnswer(); return; }
     if (e.name === 'AbortError' || myGen !== gen) return;
     if (!full) { fail("Ma réponse s'est perdue en route, désolé.", e); return; }
   }
+  if (redo) { if (myGen === gen) lookAndAnswer(); return; }
   if (heardNothing) {
     streamDone = true; abortCtl = null; setState('idle'); setMood('sad', 1500);
     showSub("Je n'ai pas compris."); hideSubLater(2500); return;
@@ -1204,7 +1350,7 @@ function unlock() {
   if (started) return; started = true; $('#hint').style.display = 'none';
   chirp(500, 900); setMood('happy', 1800);
   try { if (window.speechSynthesis) speechSynthesis.speak(new SpeechSynthesisUtterance(' ')); } catch (e) {}
-  goFullscreen(); keepAwake();
+  goFullscreen(); keepAwake(); cameraOn();
   if (!(PROV[cfg.provider] || PROV.gemini).key()) setTimeout(() => say("Coucou ! Pour que je puisse te parler, entre une clé API dans les réglages, avec la petite roue en haut à droite.", 'happy', true), 600);
 }
 async function goFullscreen() {
@@ -1216,7 +1362,7 @@ async function keepAwake() {
   try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wl = await navigator.wakeLock.request('screen'); } catch (e) {}
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') { keepAwake(); } else { interrupt(); if (state !== 'asleep') setState('idle'); }
+  if (document.visibilityState === 'visible') { keepAwake(); cameraOn(); } else { interrupt(); if (state !== 'asleep') setState('idle'); }
 });
 
 function lookAt(px, py) {
@@ -1307,7 +1453,7 @@ $('#b_models').onclick = async () => {
 $('#s_lang').onchange = () => { cfg.lang = $('#s_lang').value; cfg.voice = ''; loadVoices(); };
 $('#gear').addEventListener('click', e => { e.stopPropagation(); if (!started) unlock(); openSettings(); });
 $('#b_close').onclick = () => { cfg = Object.assign({}, DEF, JSON.parse(localStorage.getItem('lumi-cfg') || '{}')); closeSettings(); };
-$('#b_save').onclick = () => { cfg = readForm(); saveCfg(); autoList = {}; ttsModels = null; aiCooldown = 0; hfBlocked = false; hfFails = 0; closeSettings(); goFullscreen(); setMood('happy', 1500); chirp(600, 1000); };
+$('#b_save').onclick = () => { cfg = readForm(); saveCfg(); if (cfg.camera) cameraOn(); else stopCamera(); autoList = {}; ttsModels = null; aiCooldown = 0; hfBlocked = false; hfFails = 0; closeSettings(); goFullscreen(); setMood('happy', 1500); chirp(600, 1000); };
 $('#b_test').onclick = async () => {
   const c = readForm(), keep = cfg, b = $('#b_test'); cfg = c;
   const txt = `Bonjour, je m'appelle ${c.name}. Voici ma voix, j'espère qu'elle te plaît !`;
@@ -1332,6 +1478,8 @@ $('#b_diag').onclick = async () => {
   const vs = (window.speechSynthesis ? speechSynthesis.getVoices() : []);
   const vf = vs.filter(v => v.lang.toLowerCase().startsWith(cfg.lang.slice(0, 2)));
   log('Voix de synthèse : ' + vs.length + ' au total, ' + vf.length + ' en ' + cfg.lang.slice(0, 2) + (vf.length ? ' ✓' : ' ✗ (installe « Services vocaux Google » / Speech Services by Google)'));
+  log('Caméra : ' + (!cfg.camera ? 'désactivée' : cam.stream && cam.stream.active ? 'active ✓' : 'inactive' + (cam.err ? ' – ' + cam.err : '')) +
+      ' · gestes : ' + (cam.rec ? 'prêts ✓' : cam.loading ? 'chargement…' : (cam.err || 'non chargés')));
   log('Mains libres : ' + (cfg.handsfree ? 'activé' + (hfBlocked ? ' (coupé après erreurs)' : '') : 'désactivé'));
   log('Service IA : ' + PROV[p].label + ' · clé : ' + (PROV[p].key() ? 'présente (' + PROV[p].key().length + ' caractères)' : 'MANQUANTE ✗'));
   if (PROV[p].key()) {
