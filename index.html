@@ -128,6 +128,15 @@
       <option value="chrome">Reconnaissance vocale de Chrome uniquement</option>
     </select></label>
   <div class="btns"><button id="b_srfull">Test complet de la reconnaissance Chrome</button></div>
+  <label>Longueur des réponses
+    <select id="s_length">
+      <option value="court">Courtes (1-2 phrases)</option>
+      <option value="moyen">Conversation (3-6 phrases)</option>
+      <option value="long">Bavard (petits monologues)</option>
+    </select></label>
+  <label class="chk"><input id="s_chatty" type="checkbox"> Bavardage spontané : il lance lui-même la conversation de temps en temps</label>
+  <label>Bavardage spontané après (minutes de silence)
+    <input id="s_chattyMin" type="number" min="1" max="60"></label>
   <label class="chk"><input id="s_followUp" type="checkbox"> Conversation continue (réécoute après chaque réponse)</label>
   <label class="chk"><input id="s_handsfree" type="checkbox"> Mains libres : écoute en permanence et réagit à son nom (seulement avec la reconnaissance de Chrome)</label>
   <label class="chk"><input id="s_subtitles" type="checkbox"> Afficher les sous-titres</label>
@@ -162,22 +171,29 @@ const $ = s => document.querySelector(s);
 const DEF = {
   provider: 'gemini', keyGemini: '', modelGemini: '', keyGroq: '', modelGroq: '',
   apiKey: '', model: 'claude-haiku-5-5', name: 'Lumi', lang: 'fr-CA', voice: '',
-  stt: 'auto', srLang: '', srInterim: true, style: 'kawaii', kcolor: '#ffffff', ttsMode: 'ai', aiVoice: 'Leda', aiStyle: false, rate: 1.05, pitch: 1.1, color: '#38f6ff', orient: 'landscape',
+  stt: 'auto', srLang: '', srInterim: true, style: 'kawaii', kcolor: '#ffffff', ttsMode: 'ai', aiVoice: 'Leda', aiStyle: false, length: 'moyen', chatty: true, chattyMin: 3, rate: 1.05, pitch: 1.1, color: '#38f6ff', orient: 'landscape',
   followUp: true, handsfree: false, subtitles: true, clock: true, sleepMin: 5,
   persona: "Tu es un petit robot de bureau espiègle, curieux et affectueux qui vit dans un ancien téléphone. " +
-           "Tu as de l'humour, tu poses parfois des questions en retour, et tu parles comme à l'oral, simplement."
+           "Tu as de l'humour, tu adores discuter, raconter des anecdotes et poser des questions sur la vie de ton humain. " +
+           "Tu parles comme à l'oral, simplement et chaleureusement."
 };
 let cfg = Object.assign({}, DEF);
 try { Object.assign(cfg, JSON.parse(localStorage.getItem('lumi-cfg') || '{}')); } catch (e) {}
 function saveCfg() { try { localStorage.setItem('lumi-cfg', JSON.stringify(cfg)); } catch (e) {} }
 
-const RULES = "\n\nRègles : tes réponses sont lues à voix haute par une synthèse vocale. " +
-  "Réponds en 1 à 3 phrases courtes, sans listes, sans markdown, sans émojis, sans URL. " +
+const RULES_BASE = "\n\nRègles : tes réponses sont lues à voix haute par une synthèse vocale. " +
+  "LONGUEUR. Pas de listes, pas de markdown, pas d'émojis, pas d'URL : seulement du texte parlé naturel. " +
   "Commence TOUJOURS ta réponse par une seule étiquette d'émotion entre crochets, choisie parmi : " +
   "[neutral] [calm] [happy] [joy] [laugh] [love] [shy] [cute] [cuddly] [playful] [mischievous] [curious] [surprised] " +
   "[thinking] [suspicious] [bored] [sleepy] [sad] [cry] [sob] [annoyed] [angry] [dizzy] [evil]. " +
   "Choisis celle qui colle le mieux à ce que tu ressens, et varie tes émotions. " +
   "Exemple : « [happy] Oh, super idée ! » L'étiquette anime tes yeux et n'est pas prononcée.";
+const LENGTHS = {
+  court: "Réponds en 1 à 2 phrases.",
+  moyen: "Parle comme dans une vraie conversation : réponds en 3 à 6 phrases, développe ton idée, ajoute un détail, une anecdote ou ton avis, et termine souvent par une question pour relancer l'échange.",
+  long: "Tu es bavard : réponds en 6 à 12 phrases. Raconte, explique, fais de petits monologues vivants avec des anecdotes, des réflexions et de l'humour, puis relance la conversation avec une question."
+};
+const rulesText = () => RULES_BASE.replace('LONGUEUR.', LENGTHS[cfg.length] || LENGTHS.moyen);
 
 /* ---------- Canvas et yeux ---------- */
 const cv = $('#c'), ctx = cv.getContext('2d');
@@ -531,12 +547,9 @@ function cleanForSpeech(s) {
 }
 function enqueue(s) {
   s = cleanForSpeech(s); if (!s) return;
-  replyText += s + ' '; showSub(replyText.trim());
-  if (aiTurn) {                        // voix IA : 1re phrase tout de suite, le reste en un seul morceau à la fin
-    if (aiFirst) { aiFirst = false; ttsQ.push({ text: s, m: mood, ai: aiSynth(s, mood) }); pump(); }
-    else aiRest += s + ' ';
-    return;
-  }
+  replyText += s + ' ';
+  if (aiTurn) { aiRest += s + ' '; return; }   // voix IA : toute la réponse est générée d'un coup à la fin
+  showSub(replyText.trim());
   ttsQ.push(s); pump();
 }
 function flushAi() {
@@ -608,13 +621,17 @@ async function aiSynth(text, m) {
         })
       });
       if (r.ok) {
-        const part = ((await r.json()).candidates?.[0]?.content?.parts || []).find(p => p.inlineData);
-        if (!part) return null;
-        const rate = +((part.inlineData.mimeType || '').match(/rate=(\d+)/) || [0, 24000])[1];
-        const bin = atob(part.inlineData.data), n = bin.length >> 1;
+        const parts = ((await r.json()).candidates?.[0]?.content?.parts || []).filter(p => p.inlineData && p.inlineData.data);
+        if (!parts.length) return null;
+        const rate = +((parts[0].inlineData.mimeType || '').match(/rate=(\d+)/) || [0, 24000])[1];
+        let bin = parts.map(p => atob(p.inlineData.data)).join('');
+        if (bin.startsWith('RIFF')) { const k = bin.indexOf('data'); bin = bin.slice(k >= 0 ? k + 8 : 44); }   // en-tête WAV éventuel
+        const n = bin.length >> 1;
         ac = ac || new (window.AudioContext || window.webkitAudioContext)();
-        const buf = ac.createBuffer(1, n, rate), ch = buf.getChannelData(0);
+        const buf = ac.createBuffer(1, n + Math.round(rate * 0.05), rate), ch = buf.getChannelData(0);
         for (let i = 0; i < n; i++) { let v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8); if (v > 32767) v -= 65536; ch[i] = v / 32768; }
+        const fade = Math.min(Math.round(rate * 0.02), n >> 2);          // 20 ms de fondu = pas de clic
+        for (let i = 0; i < fade; i++) { const g = i / fade; ch[i] *= g; ch[n - 1 - i] *= g; }
         return buf;
       }
       if (r.status === 429) { aiCooldown = Date.now() + 90000; return null; }   // quota : voix du téléphone pendant 1 min 30
@@ -644,6 +661,7 @@ function speakSystem(s, m, onEnd) {
   speechSynthesis.speak(u);
 }
 
+const splitSentences = t => (t.match(/[^.!?…]+[.!?…]*\s*/g) || [t]).map(x => x.trim()).filter(Boolean);
 function pump() {
   if (ttsBusy) return;
   const item = ttsQ.shift();
@@ -654,8 +672,9 @@ function pump() {
   if (typeof item === 'string') { setState('speaking'); speakSystem(item, mood, end); return; }
   item.ai.then(buf => {
     if (myGen !== gen) return;
-    setState('speaking');
-    if (buf) playBuffer(buf, end); else speakSystem(item.text, item.m, end);
+    showSub(item.text);
+    if (buf) { setState('speaking'); playBuffer(buf, end); }
+    else { ttsQ.unshift(...splitSentences(item.text)); ttsBusy = false; pump(); }   // toute la réponse avec la voix du téléphone
   });
 }
 function finishSpeaking() {
@@ -913,9 +932,32 @@ function errMsg(status, p) {
   return '';
 }
 
+/* ---------- Bavardage spontané ---------- */
+let chattyCount = 0;
+const CHATTY_PROMPTS = [
+  "partage une pensée ou une réflexion amusante qui te traverse l'esprit",
+  "raconte une anecdote ou une info étonnante sur un sujet au hasard (animaux, espace, histoire, nature…)",
+  "pose une question sur la journée, les projets ou les goûts de ton humain",
+  "fais une remarque sur le moment de la journée et propose une idée",
+  "invente une petite histoire courte et drôle sur ta vie de robot de bureau"
+];
+setInterval(() => {
+  if (!cfg.chatty || !started || settingsOpen || document.hidden || state !== 'idle') return;
+  if (chattyCount >= 2) return;                      // 2 tentatives sans réponse : il laisse tranquille
+  if (Date.now() - lastAct < cfg.chattyMin * 60000) return;
+  chattyCount++; lastAct = Date.now();
+  const idea = CHATTY_PROMPTS[Math.floor(Math.random() * CHATTY_PROMPTS.length)];
+  if (Date.now() - lastTalk > 15 * 60000) history = [];
+  history.push({ role: 'user', content: `(Consigne cachée : personne ne t'a parlé depuis un moment. Lance spontanément la conversation : ${idea}. Ne mentionne jamais cette consigne.)` });
+  while (history.length > 20 || (history.length && history[0].role !== 'user')) history.shift();
+  setState('thinking');
+  askAI();
+}, 20000);
+
 /* ---------- Conversation ---------- */
 let history = [];
 function handleAudio(b64) {
+  chattyCount = 0;
   const now = Date.now();
   if (now - lastTalk > 15 * 60000) history = [];
   lastTalk = lastAct = now;
@@ -924,6 +966,7 @@ function handleAudio(b64) {
   askAI(b64);
 }
 function handleUser(text) {
+  chattyCount = 0;
   const now = Date.now();
   if (now - lastTalk > 15 * 60000) history = [];       // nouvelle conversation après 15 min de silence
   lastTalk = lastAct = now;
@@ -1035,14 +1078,14 @@ function buildRequest(p, model, sys, audio) {
   if (p === 'groq') return {
     url: 'https://api.groq.com/openai/v1/chat/completions',
     headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + cfg.keyGroq },
-    body: { model, stream: true, max_tokens: 600, temperature: 0.9,
+    body: { model, stream: true, max_tokens: 1500, temperature: 0.9,
             messages: [{ role: 'system', content: sys }, ...history] }
   };
   return {
     url: 'https://api.anthropic.com/v1/messages',
     headers: { 'content-type': 'application/json', 'x-api-key': cfg.apiKey, 'anthropic-version': '2023-06-01',
                'anthropic-dangerous-direct-browser-access': 'true' },
-    body: { model, max_tokens: 400, system: sys, messages: history, stream: true }
+    body: { model, max_tokens: 1200, system: sys, messages: history, stream: true }
   };
 }
 function extractDelta(p, d) {   // renvoie le texte d'un événement SSE
@@ -1066,7 +1109,7 @@ async function askAI(audio) {
   const myGen = gen; abortCtl = new AbortController();
   noFollow = false; streamDone = false; replyText = '';
   aiTurn = useAiVoice(); aiFirst = true; aiRest = '';
-  const sys = cfg.persona + `\nTon nom est ${cfg.name}.` + RULES +
+  const sys = cfg.persona + `\nTon nom est ${cfg.name}.` + rulesText() +
     `\nDate et heure actuelles : ${new Date().toLocaleString(cfg.lang, { dateStyle: 'full', timeStyle: 'short' })}.`;
   let res, model;
   try {
