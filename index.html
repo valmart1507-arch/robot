@@ -81,7 +81,25 @@
       <option value="fr-FR">Français (France)</option>
       <option value="en-US">English (US)</option>
     </select></label>
-  <label>Voix
+  <label>Type de voix
+    <select id="s_ttsMode">
+      <option value="ai">Voix IA naturelle (Gemini, gratuite mais limitée)</option>
+      <option value="system">Voix du téléphone (instantanée, illimitée)</option>
+    </select></label>
+  <label>Voix IA
+    <select id="s_aiVoice">
+      <option value="Leda">Leda – jeune</option>
+      <option value="Puck">Puck – enjouée</option>
+      <option value="Zephyr">Zephyr – lumineuse</option>
+      <option value="Aoede">Aoede – légère</option>
+      <option value="Kore">Kore – ferme</option>
+      <option value="Fenrir">Fenrir – excitée</option>
+      <option value="Achird">Achird – amicale</option>
+      <option value="Sulafat">Sulafat – chaleureuse</option>
+      <option value="Laomedeia">Laomedeia – enjouée</option>
+      <option value="Charon">Charon – posée</option>
+    </select></label>
+  <label>Voix du téléphone (utilisée aussi si la voix IA est indisponible)
     <select id="s_voice"></select></label>
   <label>Vitesse de la voix : <span id="v_rate"></span>
     <input id="s_rate" type="range" min="0.6" max="1.6" step="0.05"></label>
@@ -143,7 +161,7 @@ const $ = s => document.querySelector(s);
 const DEF = {
   provider: 'gemini', keyGemini: '', modelGemini: '', keyGroq: '', modelGroq: '',
   apiKey: '', model: 'claude-haiku-5-5', name: 'Lumi', lang: 'fr-CA', voice: '',
-  stt: 'auto', srLang: '', srInterim: true, style: 'kawaii', kcolor: '#ffffff', rate: 1.05, pitch: 1.3, color: '#38f6ff', orient: 'landscape',
+  stt: 'auto', srLang: '', srInterim: true, style: 'kawaii', kcolor: '#ffffff', ttsMode: 'ai', aiVoice: 'Leda', rate: 1.05, pitch: 1.1, color: '#38f6ff', orient: 'landscape',
   followUp: true, handsfree: false, subtitles: true, clock: true, sleepMin: 5,
   persona: "Tu es un petit robot de bureau espiègle, curieux et affectueux qui vit dans un ancien téléphone. " +
            "Tu as de l'humour, tu poses parfois des questions en retour, et tu parles comme à l'oral, simplement."
@@ -512,22 +530,122 @@ function cleanForSpeech(s) {
 }
 function enqueue(s) {
   s = cleanForSpeech(s); if (!s) return;
-  ttsQ.push(s); replyText += s + ' '; showSub(replyText.trim()); pump();
+  replyText += s + ' '; showSub(replyText.trim());
+  if (aiTurn) {                        // voix IA : 1re phrase tout de suite, le reste en un seul morceau à la fin
+    if (aiFirst) { aiFirst = false; ttsQ.push({ text: s, m: mood, ai: aiSynth(s, mood) }); pump(); }
+    else aiRest += s + ' ';
+    return;
+  }
+  ttsQ.push(s); pump();
 }
-function pump() {
-  if (ttsBusy) return;
-  const s = ttsQ.shift();
-  if (s === undefined) { if (streamDone && (state === 'speaking' || state === 'thinking')) finishSpeaking(); return; }
-  if (!window.speechSynthesis) { ttsBusy = false; setTimeout(pump, 0); return; }
-  ttsBusy = true; setState('speaking');
-  const myGen = gen, u = new SpeechSynthesisUtterance(s);
+function flushAi() {
+  const t = aiRest.trim(); aiRest = '';
+  if (aiTurn && t) ttsQ.push({ text: t, m: mood, ai: aiSynth(t, mood) });
+}
+/* ---------- Voix ---------- */
+// Intonation de la voix du téléphone selon l'émotion : [vitesse, hauteur]
+const PROSODY = {
+  happy: [1.06, 1.08], joy: [1.1, 1.12], laugh: [1.12, 1.15], love: [0.96, 1.1], shy: [0.94, 1.12],
+  cute: [1.0, 1.15], cuddly: [0.95, 1.08], playful: [1.08, 1.1], mischievous: [1.04, 0.98],
+  curious: [1.0, 1.08], surprised: [1.06, 1.18], thinking: [0.94, 1.0], suspicious: [0.95, 0.94],
+  bored: [0.88, 0.94], sleepy: [0.84, 0.92], sad: [0.88, 0.9], cry: [0.86, 0.88], sob: [0.86, 0.86],
+  annoyed: [1.02, 0.92], angry: [1.06, 0.88], dizzy: [0.96, 1.05], evil: [0.94, 0.86]
+};
+// Façon de parler demandée à la voix IA selon l'émotion
+const STYLE = {
+  neutral: "d'un ton naturel et amical", calm: "calmement, d'une voix douce", happy: "d'un ton joyeux et souriant",
+  joy: "avec enthousiasme, d'un ton pétillant", laugh: "en riant, d'un ton très amusé", love: "tendrement, d'une voix affectueuse",
+  shy: "timidement, d'une petite voix gênée", cute: "d'un ton mignon et enjoué", cuddly: "tout doucement, d'un ton câlin",
+  playful: "d'un ton taquin et malicieux", mischievous: "d'un ton espiègle, comme si tu préparais une bêtise",
+  curious: "d'un ton curieux et intrigué", surprised: "d'un ton surpris et étonné", thinking: "d'un ton pensif, en réfléchissant",
+  suspicious: "d'un ton méfiant", bored: "d'un ton blasé et traînant", sleepy: "d'une voix ensommeillée, en bâillant presque",
+  sad: "d'un ton triste", cry: "d'une voix triste et émue, au bord des larmes", sob: "en sanglotant un peu",
+  annoyed: "d'un ton agacé", angry: "d'un ton fâché mais pas méchant", dizzy: "d'un ton étourdi et confus",
+  evil: "d'un ton faussement diabolique et théâtral"
+};
+let aiTurn = false, aiFirst = true, aiRest = '', aiCooldown = 0, aiSrc = null, ttsModels = null;
+
+const useAiVoice = () => cfg.ttsMode === 'ai' && !!cfg.keyGemini && Date.now() > aiCooldown;
+
+async function ttsModelList() {
+  if (ttsModels) return ttsModels;
+  const ids = (await listModelsGemini()).filter(id => /tts/i.test(id));
+  const ver = id => parseFloat((id.match(/(\d+(?:\.\d+)?)/) || [0, 0])[1]);
+  ids.sort((a, b) => (/pro/.test(a) ? 1 : 0) - (/pro/.test(b) ? 1 : 0) || ver(b) - ver(a) ||
+                     (/lite/.test(b) ? 1 : 0) - (/lite/.test(a) ? 1 : 0));
+  ttsModels = ids;
+  return ids;
+}
+async function listModelsGemini() {
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=' + encodeURIComponent(cfg.keyGemini));
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return ((await r.json()).models || []).map(m => m.name.replace(/^models\//, ''));
+}
+// Demande à Gemini de lire le texte ; renvoie un AudioBuffer, ou null en cas d'échec
+async function aiSynth(text, m) {
+  try {
+    const models = await ttsModelList();
+    if (!models.length) return null;
+    const prompt = `Dis en français ${STYLE[m] || STYLE.neutral}, de façon naturelle et vivante : ${text}`;
+    for (const model of models.slice(0, 3)) {
+      const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(cfg.keyGemini)}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: { responseModalities: ['AUDIO'],
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: cfg.aiVoice || 'Leda' } } } }
+        })
+      });
+      if (r.ok) {
+        const part = ((await r.json()).candidates?.[0]?.content?.parts || []).find(p => p.inlineData);
+        if (!part) return null;
+        const rate = +((part.inlineData.mimeType || '').match(/rate=(\d+)/) || [0, 24000])[1];
+        const bin = atob(part.inlineData.data), n = bin.length >> 1;
+        ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+        const buf = ac.createBuffer(1, n, rate), ch = buf.getChannelData(0);
+        for (let i = 0; i < n; i++) { let v = bin.charCodeAt(2 * i) | (bin.charCodeAt(2 * i + 1) << 8); if (v > 32767) v -= 65536; ch[i] = v / 32768; }
+        return buf;
+      }
+      if (r.status === 429) { aiCooldown = Date.now() + 90000; return null; }   // quota : voix du téléphone pendant 1 min 30
+      if (![404, 500, 503].includes(r.status)) return null;
+    }
+  } catch (e) { console.warn(e); }
+  return null;
+}
+function playBuffer(buf, onEnd) {
+  ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+  if (ac.state === 'suspended') ac.resume();
+  const src = ac.createBufferSource(); src.buffer = buf; src.connect(ac.destination);
+  src.onended = () => { if (aiSrc === src) aiSrc = null; onEnd(); };
+  aiSrc = src; src.start();
+}
+function speakSystem(s, m, onEnd) {
+  if (!window.speechSynthesis) { setTimeout(onEnd, 0); return; }
+  const u = new SpeechSynthesisUtterance(s);
   u.lang = cfg.lang; const v = pickVoice(); if (v) u.voice = v;
-  u.rate = cfg.rate; u.pitch = cfg.pitch;
+  const [kr, kp] = PROSODY[m] || [1, 1], jit = () => 1 + (Math.random() - 0.5) * 0.08;
+  u.rate = clamp(cfg.rate * kr * jit(), 0.5, 2);
+  u.pitch = clamp(cfg.pitch * kp * jit() * (/\?\s*$/.test(s) ? 1.06 : 1), 0.3, 2);
   let done = false;
-  const end = () => { if (done) return; done = true; clearTimeout(to); if (myGen !== gen) return; ttsBusy = false; pump(); };
-  const to = setTimeout(end, 4000 + s.length * 110 / cfg.rate);   // filet de sécurité Android
+  const end = () => { if (done) return; done = true; clearTimeout(to); onEnd(); };
+  const to = setTimeout(end, 4000 + s.length * 110 / u.rate);   // filet de sécurité Android
   u.onend = end; u.onerror = end;
   speechSynthesis.speak(u);
+}
+
+function pump() {
+  if (ttsBusy) return;
+  const item = ttsQ.shift();
+  if (item === undefined) { if (streamDone && (state === 'speaking' || state === 'thinking')) finishSpeaking(); return; }
+  ttsBusy = true;
+  const myGen = gen;
+  const end = () => { if (myGen !== gen) return; ttsBusy = false; pump(); };
+  if (typeof item === 'string') { setState('speaking'); speakSystem(item, mood, end); return; }
+  item.ai.then(buf => {
+    if (myGen !== gen) return;
+    setState('speaking');
+    if (buf) playBuffer(buf, end); else speakSystem(item.text, item.m, end);
+  });
 }
 function finishSpeaking() {
   setMood(mood, 1500); setState('idle'); hideSubLater();
@@ -537,6 +655,7 @@ function interrupt() {
   gen++; if (abortCtl) abortCtl.abort(); abortCtl = null;
   ttsQ = []; ttsBusy = false; streamDone = true;
   try { speechSynthesis.cancel(); } catch (e) {}
+  try { if (aiSrc) aiSrc.stop(); } catch (e) {} aiSrc = null; aiTurn = false; aiRest = '';
   stopRec(); stopDirect();
 }
 function say(text, m = 'neutral', nf = false) {
@@ -935,6 +1054,7 @@ async function askAI(audio) {
   interrupt();
   const myGen = gen; abortCtl = new AbortController();
   noFollow = false; streamDone = false; replyText = '';
+  aiTurn = useAiVoice(); aiFirst = true; aiRest = '';
   const sys = cfg.persona + `\nTon nom est ${cfg.name}.` + RULES +
     `\nDate et heure actuelles : ${new Date().toLocaleString(cfg.lang, { dateStyle: 'full', timeStyle: 'short' })}.`;
   let res, model;
@@ -1021,7 +1141,7 @@ async function askAI(audio) {
   if (audio && (!history.length || history[history.length - 1].role !== 'user')) history.push({ role: 'user', content: '(message vocal)' });
   if (clean) history.push({ role: 'assistant', content: clean });
   else if (history.length && history[history.length - 1].role === 'user') history.pop();
-  streamDone = true; abortCtl = null; pump();
+  flushAi(); streamDone = true; abortCtl = null; pump();
 }
 
 /* ---------- Toucher ---------- */
@@ -1133,12 +1253,18 @@ $('#b_models').onclick = async () => {
 $('#s_lang').onchange = () => { cfg.lang = $('#s_lang').value; cfg.voice = ''; loadVoices(); };
 $('#gear').addEventListener('click', e => { e.stopPropagation(); if (!started) unlock(); openSettings(); });
 $('#b_close').onclick = () => { cfg = Object.assign({}, DEF, JSON.parse(localStorage.getItem('lumi-cfg') || '{}')); closeSettings(); };
-$('#b_save').onclick = () => { cfg = readForm(); saveCfg(); autoList = {}; hfBlocked = false; hfFails = 0; closeSettings(); goFullscreen(); setMood('happy', 1500); chirp(600, 1000); };
-$('#b_test').onclick = () => {
-  const c = readForm(), keep = cfg; cfg = c;
-  const u = new SpeechSynthesisUtterance(`Bonjour, je m'appelle ${c.name}. Voici ma voix !`);
-  u.lang = c.lang; const v = pickVoice(); if (v) u.voice = v; u.rate = c.rate; u.pitch = c.pitch;
-  speechSynthesis.cancel(); speechSynthesis.speak(u); cfg = keep;
+$('#b_save').onclick = () => { cfg = readForm(); saveCfg(); autoList = {}; ttsModels = null; aiCooldown = 0; hfBlocked = false; hfFails = 0; closeSettings(); goFullscreen(); setMood('happy', 1500); chirp(600, 1000); };
+$('#b_test').onclick = async () => {
+  const c = readForm(), keep = cfg, b = $('#b_test'); cfg = c;
+  const txt = `Bonjour, je m'appelle ${c.name}. Voici ma voix, j'espère qu'elle te plaît !`;
+  try { speechSynthesis.cancel(); } catch (e) {}
+  if (c.ttsMode === 'ai' && c.keyGemini) {
+    b.textContent = 'Génération…'; ttsModels = null;
+    const buf = await aiSynth(txt, 'happy');
+    b.textContent = 'Tester la voix';
+    if (buf) playBuffer(buf, () => {}); else { b.textContent = 'Voix IA indisponible, voix du téléphone'; speakSystem(txt, 'happy', () => {}); }
+  } else speakSystem(txt, 'happy', () => {});
+  cfg = keep;
 };
 $('#b_diag').onclick = async () => {
   const out = $('#diag'); out.style.display = 'block';
