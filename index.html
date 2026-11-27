@@ -491,7 +491,6 @@ const PROV = {
   groq:   { label: 'Groq',   key: () => cfg.keyGroq,   site: 'console.groq.com' },
   claude: { label: 'Claude', key: () => cfg.apiKey,    site: 'console.anthropic.com' }
 };
-let autoModel = {};   // modèle détecté automatiquement, par fournisseur
 
 async function listModels(p) {
   const key = PROV[p].key();
@@ -510,30 +509,50 @@ async function listModels(p) {
   }
   return ['claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5'];
 }
-function bestModel(p, ids) {
-  const bad = /(image|tts|audio|live|embed|vision|guard|whisper|prompt|aqa|learnlm|robotics|computer|native|safeguard|orpheus|playai)/i;
+function rankModels(p, ids) {
+  const bad = /(image|tts|audio|live|embed|vision|guard|whisper|prompt|aqa|learnlm|robotics|computer|native|safeguard|orpheus|playai|gemma)/i;
   ids = ids.filter(id => !bad.test(id));
   const ver = id => parseFloat((id.match(/(\d+(?:\.\d+)?)/) || [0, 0])[1]);
-  const unstable = id => /(preview|exp|latest)/i.test(id) ? 1 : 0;
+  const unstable = id => /(preview|exp)/i.test(id) ? 1 : 0;
   if (p === 'gemini') {
     const flash = ids.filter(id => /^gemini-.*flash/i.test(id));
     flash.sort((a, b) => unstable(a) - unstable(b) || ver(b) - ver(a) || (/lite/.test(b) ? 1 : 0) - (/lite/.test(a) ? 1 : 0));
-    return flash[0] || ids.find(id => /^gemini/.test(id));
+    const others = ids.filter(id => /^gemini/.test(id) && !flash.includes(id) && !/pro/.test(id));
+    return [...flash, ...others];
   }
   if (p === 'groq') {
     const pref = ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'llama-3.1-8b-instant'];
-    return pref.find(x => ids.includes(x)) || ids.find(id => /llama|gpt-oss|qwen|kimi/i.test(id)) || ids[0];
+    return [...pref.filter(x => ids.includes(x)), ...ids.filter(id => !pref.includes(id) && /llama|gpt-oss|qwen|kimi/i.test(id))];
   }
-  return ids[0];
+  return ids;
 }
-async function modelFor(p) {
+const bestModel = (p, ids) => rankModels(p, ids)[0];
+let autoList = {};
+// Liste des modèles à essayer, dans l'ordre (le dernier qui a marché en premier)
+async function modelCandidates(p) {
   const manual = p === 'gemini' ? cfg.modelGemini : p === 'groq' ? cfg.modelGroq : cfg.model;
-  if (manual) return manual;
-  if (!autoModel[p]) autoModel[p] = bestModel(p, await listModels(p));
-  if (!autoModel[p]) throw new Error('aucun modèle');
-  return autoModel[p];
+  if (manual) return [manual];
+  if (!autoList[p] || !autoList[p].length) autoList[p] = rankModels(p, await listModels(p));
+  if (!autoList[p].length) throw new Error('aucun modèle');
+  return autoList[p].slice(0, 5);
 }
-
+// Ouvre la réponse en flux ; si un modèle est surchargé ou épuisé, essaie le suivant
+async function openStream(p, sys, signal) {
+  const cands = await modelCandidates(p);
+  let last = null;
+  for (const model of cands) {
+    const rq = buildRequest(p, model, sys);
+    const res = await fetch(rq.url, { method: 'POST', signal, headers: rq.headers, body: JSON.stringify(rq.body) });
+    if (res.ok) {
+      if (autoList[p] && autoList[p][0] !== model) autoList[p] = [model, ...autoList[p].filter(m => m !== model)];
+      return { res, model };
+    }
+    last = { res, model };
+    if (![404, 429, 500, 503, 529].includes(res.status)) break;
+    if (autoList[p]) autoList[p] = [...autoList[p].filter(m => m !== model), model];   // l'envoie en fin de liste
+  }
+  return last;
+}
 function buildRequest(p, model, sys) {
   if (p === 'gemini') return {
     url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(cfg.keyGemini)}`,
@@ -579,10 +598,8 @@ async function askAI() {
     `\nDate et heure actuelles : ${new Date().toLocaleString(cfg.lang, { dateStyle: 'full', timeStyle: 'short' })}.`;
   let res, model;
   try {
-    model = await modelFor(p);
+    ({ res, model } = await openStream(p, sys, abortCtl.signal));
     if (myGen !== gen) return;
-    const rq = buildRequest(p, model, sys);
-    res = await fetch(rq.url, { method: 'POST', signal: abortCtl.signal, headers: rq.headers, body: JSON.stringify(rq.body) });
   } catch (e) {
     if (e.name === 'AbortError' || myGen !== gen) return;
     if (/HTTP (400|401|403)/.test(e.message)) fail(`Ma clé API ${PROV[p].label} ne fonctionne pas, vérifie-la dans les réglages.`, e);
@@ -592,11 +609,10 @@ async function askAI() {
   if (!res.ok) {
     let detail = ''; try { const j = await res.json(); detail = (Array.isArray(j) ? j[0] : j).error?.message || ''; } catch (e) {}
     const keyBad = res.status === 401 || res.status === 403 || /api key|api_key/i.test(detail);
-    if (res.status === 404) autoModel[p] = null;
     const msg = keyBad ? `Ma clé API ${PROV[p].label} ne fonctionne pas, vérifie-la dans les réglages.`
               : res.status === 404 ? "Je ne trouve pas ce modèle. Laisse le champ modèle vide dans les réglages pour que je choisisse tout seul."
               : res.status === 429 ? "J'ai atteint ma limite gratuite pour le moment. Réessaie dans une minute, ou demain si c'est la limite du jour."
-              : res.status === 503 || res.status === 529 ? "Je suis un peu débordé, réessaie dans un instant."
+              : res.status === 503 || res.status === 529 ? "Les serveurs de Google sont débordés en ce moment. Réessaie dans un instant."
               : "Oups, j'ai eu une erreur " + res.status + ".";
     if (myGen === gen) fail(msg, detail); return;
   }
@@ -754,7 +770,7 @@ $('#b_models').onclick = async () => {
 $('#s_lang').onchange = () => { cfg.lang = $('#s_lang').value; cfg.voice = ''; loadVoices(); };
 $('#gear').addEventListener('click', e => { e.stopPropagation(); if (!started) unlock(); openSettings(); });
 $('#b_close').onclick = () => { cfg = Object.assign({}, DEF, JSON.parse(localStorage.getItem('lumi-cfg') || '{}')); closeSettings(); };
-$('#b_save').onclick = () => { cfg = readForm(); saveCfg(); autoModel = {}; hfBlocked = false; hfFails = 0; closeSettings(); goFullscreen(); setMood('happy', 1500); chirp(600, 1000); };
+$('#b_save').onclick = () => { cfg = readForm(); saveCfg(); autoList = {}; hfBlocked = false; hfFails = 0; closeSettings(); goFullscreen(); setMood('happy', 1500); chirp(600, 1000); };
 $('#b_test').onclick = () => {
   const c = readForm(), keep = cfg; cfg = c;
   const u = new SpeechSynthesisUtterance(`Bonjour, je m'appelle ${c.name}. Voici ma voix !`);
@@ -777,11 +793,12 @@ $('#b_diag').onclick = async () => {
   log('Service IA : ' + PROV[p].label + ' · clé : ' + (PROV[p].key() ? 'présente (' + PROV[p].key().length + ' caractères)' : 'MANQUANTE ✗'));
   if (PROV[p].key()) {
     try {
-      autoModel = {}; const model = await modelFor(p); log('Modèle : ' + model);
+      autoList = {};
+      log('Modèles essayés dans l\'ordre : ' + (await modelCandidates(p)).join(', '));
       const saveH = history; history = [{ role: 'user', content: 'Dis bonjour.' }];
-      const rq = buildRequest(p, model, 'Réponds en une phrase courte.');
-      const r = await fetch(rq.url, { method: 'POST', headers: rq.headers, body: JSON.stringify(rq.body) });
-      history = saveH;
+      let r, model;
+      try { ({ res: r, model } = await openStream(p, 'Réponds en une phrase courte.')); } finally { history = saveH; }
+      log('Modèle utilisé : ' + model);
       if (!r.ok) { let d = ''; try { d = await r.text(); } catch (e) {} log('Test IA : ERREUR ' + r.status + ' ✗\n' + d.slice(0, 300)); }
       else {
         const txt = await r.text(); let ans = '';
