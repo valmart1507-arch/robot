@@ -444,7 +444,7 @@ function frame(now) {
   }
 
   // regard
-  if (!touching && now - handSeen > 700) {
+  if (!touching && now - handSeen > 1500) {
     if (state === 'thinking') { gazeT.x = 22; gazeT.y = -20; }
     else if (state === 'listening') { gazeT.x = 0; gazeT.y = 0; }
     else if (state === 'asleep') { gazeT.x = 0; gazeT.y = 6; }
@@ -454,7 +454,7 @@ function frame(now) {
       nextSacc = now + rand(700, 3500);
     }
   }
-  gaze.x += (gazeT.x - gaze.x) * 0.22; gaze.y += (gazeT.y - gaze.y) * 0.22;
+  gaze.x += (gazeT.x - gaze.x) * 0.25; gaze.y += (gazeT.y - gaze.y) * 0.25;
 
   // animation selon l'état
   let hMul = blink, glow = 18;
@@ -957,7 +957,25 @@ function errMsg(status, p) {
 const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
 const GEST_MODEL = 'https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task';
 const cam = { stream: null, video: null, rec: null, loading: false, timer: 0, hold: { name: '', n: 0 }, cool: 0, err: '' };
-let handSeen = -1e9;
+let handSeen = -1e9, trackSrc = '';
+// Suivi de secours : repère ce qui bouge devant la caméra (différence entre deux images)
+const mo = { c: null, x: null, prev: null };
+function motionTrack() {
+  const v = cam.video; if (!v || !v.videoWidth) return null;
+  if (!mo.c) { mo.c = document.createElement('canvas'); mo.c.width = 64; mo.c.height = 48; mo.x = mo.c.getContext('2d', { willReadFrequently: true }); }
+  mo.x.drawImage(v, 0, 0, 64, 48);
+  const d = mo.x.getImageData(0, 0, 64, 48).data, g = new Uint8Array(64 * 48);
+  for (let i = 0; i < g.length; i++) g[i] = (d[i * 4] * 3 + d[i * 4 + 1] * 4 + d[i * 4 + 2]) >> 3;
+  const p = mo.prev; mo.prev = g; if (!p) return null;
+  let n = 0, sx = 0, sy = 0;
+  for (let y = 0; y < 48; y++) for (let x = 0; x < 64; x++) { const i = y * 64 + x; if (Math.abs(g[i] - p[i]) > 28) { n++; sx += x; sy += y; } }
+  if (n < 20 || n > 64 * 48 * 0.45) return null;     // trop peu = bruit ; trop = changement de lumière
+  return { x: sx / n / 64, y: sy / n / 48 };
+}
+function lookAtCam(x, y, src) {   // x, y entre 0 et 1 dans l'image de la caméra (non inversée)
+  handSeen = performance.now(); trackSrc = src;
+  gazeT.x = clamp((0.5 - x) * 150, -62, 62); gazeT.y = clamp((y - 0.5) * 95, -36, 36);
+}
 
 const VISION_RE = /(tu vois|vois[- ]tu|tu peux voir|regarde|qu['’]est[- ]ce que (c['’]est|tu vois|je tiens|j['’]ai (dans|en) (la|les) main)|c['’]est quoi (ça|ca|ce truc)|je te montre|devine ce que|décris|lis (ça|ca|ce|cette)|de quelle couleur|combien de doigts|comment je suis habillé|tu me trouves comment|à quoi je ressemble)/i;
 const visionWanted = t => cfg.camera && cfg.provider !== 'groq' && VISION_RE.test(t || '');
@@ -1025,14 +1043,23 @@ async function loadGestures() {
 function gestureLoop() {
   clearTimeout(cam.timer);
   if (!cfg.camera) return;
-  cam.timer = setTimeout(gestureLoop, state === 'asleep' ? 330 : 125);   // 3 images/s endormi, 8 éveillé
-  if (!cam.rec || !cam.video || cam.video.readyState < 2 || settingsOpen || document.hidden) return;
-  let r; try { r = cam.rec.recognizeForVideo(cam.video, performance.now()); } catch (e) { return; }
-  const lm = r.landmarks && r.landmarks[0];
-  if (lm && state !== 'asleep') {               // les yeux suivent la main (image miroir)
-    handSeen = performance.now();
-    gazeT.x = clamp((0.5 - lm[9].x) * 90, -36, 36); gazeT.y = clamp((lm[9].y - 0.5) * 55, -22, 22);
+  const following = performance.now() - handSeen < 1500;
+  cam.timer = setTimeout(gestureLoop, state === 'asleep' ? 330 : following ? 66 : 125);   // 15 images/s quand il suit
+  if (!cam.video || cam.video.readyState < 2 || settingsOpen || document.hidden) return;
+  let r = null;
+  if (cam.rec) { try { r = cam.rec.recognizeForVideo(cam.video, performance.now()); } catch (e) { r = null; } }
+  const lm = r && r.landmarks && r.landmarks[0];
+  if (state !== 'asleep') {                     // les yeux suivent la main, sinon ce qui bouge
+    if (lm) {
+      const pts = [0, 5, 9, 13, 17].map(i => lm[i]);
+      lookAtCam(pts.reduce((a, q) => a + q.x, 0) / 5, pts.reduce((a, q) => a + q.y, 0) / 5, 'main');
+      mo.prev = null;
+    } else {
+      const m = motionTrack();
+      if (m) lookAtCam(m.x, m.y, 'mouvement');
+    }
   }
+  if (!r) return;
   const g = r.gestures && r.gestures[0] && r.gestures[0][0];
   const name = g && g.score > 0.6 && g.categoryName !== 'None' ? g.categoryName : '';
   if (name && name === cam.hold.name) cam.hold.n++; else cam.hold = { name, n: name ? 1 : 0 };
@@ -1081,7 +1108,7 @@ async function selfie() {
 }
 function cameraOn() {
   if (!cfg.camera || !started) return;
-  startCamera().then(ok => { if (ok) loadGestures().then(gestureLoop); });
+  startCamera().then(ok => { if (ok) { gestureLoop(); loadGestures(); } });
 }
 
 /* ---------- Bavardage spontané ---------- */
@@ -1498,6 +1525,7 @@ $('#b_diag').onclick = async () => {
   const vf = vs.filter(v => v.lang.toLowerCase().startsWith(cfg.lang.slice(0, 2)));
   log('Voix de synthèse : ' + vs.length + ' au total, ' + vf.length + ' en ' + cfg.lang.slice(0, 2) + (vf.length ? ' ✓' : ' ✗ (installe « Services vocaux Google » / Speech Services by Google)'));
   log('Caméra : ' + (!cfg.camera ? 'désactivée' : cam.stream && cam.stream.active ? 'active ✓' : 'inactive' + (cam.err ? ' – ' + cam.err : '')) +
+      ' · suivi : ' + (performance.now() - handSeen < 3000 ? trackSrc + ' ✓' : 'rien détecté pour l\'instant') +
       ' · gestes : ' + (cam.rec ? 'prêts ✓' : cam.loading ? 'chargement…' : (cam.err || 'non chargés')));
   log('Mains libres : ' + (cfg.handsfree ? 'activé' + (hfBlocked ? ' (coupé après erreurs)' : '') : 'désactivé'));
   log('Service IA : ' + PROV[p].label + ' · clé : ' + (PROV[p].key() ? 'présente (' + PROV[p].key().length + ' caractères)' : 'MANQUANTE ✗'));
