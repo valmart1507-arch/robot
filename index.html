@@ -778,8 +778,8 @@ $('#b_diag').onclick = async () => {
   if (PROV[p].key()) {
     try {
       autoModel = {}; const model = await modelFor(p); log('Modèle : ' + model);
-      const rq = buildRequest(p, model, 'Réponds en une phrase courte.');
       const saveH = history; history = [{ role: 'user', content: 'Dis bonjour.' }];
+      const rq = buildRequest(p, model, 'Réponds en une phrase courte.');
       const r = await fetch(rq.url, { method: 'POST', headers: rq.headers, body: JSON.stringify(rq.body) });
       history = saveH;
       if (!r.ok) { let d = ''; try { d = await r.text(); } catch (e) {} log('Test IA : ERREUR ' + r.status + ' ✗\n' + d.slice(0, 300)); }
