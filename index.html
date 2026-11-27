@@ -105,6 +105,8 @@
     <button id="b_test">Tester la voix</button>
     <button id="b_forget">Oublier la conversation</button>
   </div>
+  <div class="btns"><button id="b_diag">Diagnostic</button></div>
+  <pre id="diag" style="white-space:pre-wrap;font-size:13px;color:#bfe;background:#07121a;border-radius:9px;padding:10px;display:none"></pre>
   <div class="btns">
     <button id="b_close">Annuler</button>
     <button id="b_save" class="pri">Enregistrer</button>
@@ -383,7 +385,7 @@ function say(text, m = 'neutral', nf = false) {
 
 /* ---------- Reconnaissance vocale ---------- */
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-let rec = null, hfBlocked = false;
+let rec = null, hfBlocked = false, lastRecError = '';
 function stopRec() {
   if (!rec) return; const r = rec; rec = null;
   r.onend = r.onresult = r.onerror = null; try { r.abort(); } catch (e) {}
@@ -395,9 +397,15 @@ function listen(followUp = false) {
   let txt = '';
   r.onresult = e => { txt = Array.from(e.results).map(x => x[0].transcript).join(''); showSub('« ' + txt + ' »', true); };
   r.onerror = e => {
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-      rec = null; say("J'ai besoin du micro. Autorise-le dans les paramètres de Chrome.", 'sad', true);
-    }
+    lastRecError = e.error;
+    const msg = {
+      'not-allowed': "J'ai besoin du micro. Autorise-le dans les paramètres de Chrome.",
+      'service-not-allowed': "Chrome ne me laisse pas utiliser la reconnaissance vocale. Vérifie que l'app Google est installée et à jour.",
+      'network': "Je n'arrive pas à joindre le service de reconnaissance vocale de Google.",
+      'audio-capture': "Je ne trouve pas de micro.",
+      'language-not-supported': "Cette langue n'est pas prise en charge pour la reconnaissance vocale. Essaie Français France dans les réglages."
+    }[e.error];
+    if (msg) { rec = null; say(msg, 'sad', true); }
   };
   r.onend = () => {
     if (rec !== r) return; rec = null;
@@ -427,22 +435,36 @@ function findWake(text) {
   }
   return null;
 }
+let hfFails = 0, hfNext = 0;
 function hfTick() {
   if (!cfg.handsfree || !SR || hfBlocked || settingsOpen || rec || !started || document.hidden) return;
   if (state !== 'idle' && state !== 'asleep') return;
+  if (Date.now() < hfNext) return;
   const r = new SR(); r.lang = cfg.lang; r.interimResults = false; r.continuous = false; rec = r;
-  let rest = null;
-  r.onresult = e => { const txt = Array.from(e.results).map(x => x[0].transcript).join(' '); const f = findWake(txt); if (f !== null) rest = f; };
-  r.onerror = e => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed') hfBlocked = true; };
+  let rest = null, heard = false, err = '';
+  const t0 = Date.now();
+  r.onresult = e => { heard = true; const txt = Array.from(e.results).map(x => x[0].transcript).join(' '); const f = findWake(txt); if (f !== null) rest = f; };
+  r.onerror = e => { err = e.error; if (e.error === 'not-allowed' || e.error === 'service-not-allowed') hfBlocked = true; };
   r.onend = () => {
     if (rec !== r) return; rec = null;
     if (rest !== null) {
+      hfFails = 0;
       if (state === 'asleep') setState('idle');
       lastAct = Date.now();
       if (rest.trim().length > 2) handleUser(rest.trim()); else listen();
-    } else setTimeout(hfTick, 250);
+      return;
+    }
+    // Échec rapide (erreur ou fin immédiate) : on espace les tentatives, puis on coupe
+    const quick = (err && err !== 'no-speech') || (!heard && Date.now() - t0 < 2500);
+    hfFails = quick ? hfFails + 1 : 0;
+    if (hfFails >= 4) {
+      hfBlocked = true;
+      showSub('Mains libres désactivé : la reconnaissance vocale échoue (' + (err || 'arrêt immédiat') + ').'); hideSubLater(8000);
+      return;
+    }
+    hfNext = Date.now() + (quick ? 2000 * Math.pow(2, hfFails) : 1500);
   };
-  try { r.start(); } catch (e) { rec = null; }
+  try { r.start(); } catch (e) { rec = null; hfNext = Date.now() + 3000; }
 }
 setInterval(hfTick, 1500);
 
@@ -732,12 +754,43 @@ $('#b_models').onclick = async () => {
 $('#s_lang').onchange = () => { cfg.lang = $('#s_lang').value; cfg.voice = ''; loadVoices(); };
 $('#gear').addEventListener('click', e => { e.stopPropagation(); if (!started) unlock(); openSettings(); });
 $('#b_close').onclick = () => { cfg = Object.assign({}, DEF, JSON.parse(localStorage.getItem('lumi-cfg') || '{}')); closeSettings(); };
-$('#b_save').onclick = () => { cfg = readForm(); saveCfg(); autoModel = {}; hfBlocked = false; closeSettings(); goFullscreen(); setMood('happy', 1500); chirp(600, 1000); };
+$('#b_save').onclick = () => { cfg = readForm(); saveCfg(); autoModel = {}; hfBlocked = false; hfFails = 0; closeSettings(); goFullscreen(); setMood('happy', 1500); chirp(600, 1000); };
 $('#b_test').onclick = () => {
   const c = readForm(), keep = cfg; cfg = c;
   const u = new SpeechSynthesisUtterance(`Bonjour, je m'appelle ${c.name}. Voici ma voix !`);
   u.lang = c.lang; const v = pickVoice(); if (v) u.voice = v; u.rate = c.rate; u.pitch = c.pitch;
   speechSynthesis.cancel(); speechSynthesis.speak(u); cfg = keep;
+};
+$('#b_diag').onclick = async () => {
+  const out = $('#diag'); out.style.display = 'block';
+  const lines = []; const log = t => { lines.push(t); out.textContent = lines.join('\n'); };
+  const keep = cfg; cfg = readForm(); const p = cfg.provider;
+  log('Navigateur : ' + (/Chrome\/(\d+)/.exec(navigator.userAgent) ? 'Chrome ' + RegExp.$1 : navigator.userAgent.slice(0, 60)));
+  log('Page sécurisée (https) : ' + (window.isSecureContext ? 'oui ✓' : 'NON ✗ (le micro ne marchera pas)'));
+  log('Reconnaissance vocale : ' + (SR ? 'disponible ✓' : 'ABSENTE ✗ (utilise Chrome)'));
+  if (lastRecError) log('Dernière erreur micro : ' + lastRecError);
+  try { const st = await navigator.permissions.query({ name: 'microphone' }); log('Permission micro : ' + st.state); } catch (e) {}
+  const vs = (window.speechSynthesis ? speechSynthesis.getVoices() : []);
+  const vf = vs.filter(v => v.lang.toLowerCase().startsWith(cfg.lang.slice(0, 2)));
+  log('Voix de synthèse : ' + vs.length + ' au total, ' + vf.length + ' en ' + cfg.lang.slice(0, 2) + (vf.length ? ' ✓' : ' ✗ (installe « Services vocaux Google » / Speech Services by Google)'));
+  log('Mains libres : ' + (cfg.handsfree ? 'activé' + (hfBlocked ? ' (coupé après erreurs)' : '') : 'désactivé'));
+  log('Service IA : ' + PROV[p].label + ' · clé : ' + (PROV[p].key() ? 'présente (' + PROV[p].key().length + ' caractères)' : 'MANQUANTE ✗'));
+  if (PROV[p].key()) {
+    try {
+      autoModel = {}; const model = await modelFor(p); log('Modèle : ' + model);
+      const rq = buildRequest(p, model, 'Réponds en une phrase courte.');
+      const saveH = history; history = [{ role: 'user', content: 'Dis bonjour.' }];
+      const r = await fetch(rq.url, { method: 'POST', headers: rq.headers, body: JSON.stringify(rq.body) });
+      history = saveH;
+      if (!r.ok) { let d = ''; try { d = await r.text(); } catch (e) {} log('Test IA : ERREUR ' + r.status + ' ✗\n' + d.slice(0, 300)); }
+      else {
+        const txt = await r.text(); let ans = '';
+        for (const line of txt.split('\n')) { if (!line.startsWith('data:')) continue; const dt = line.slice(5).trim(); if (!dt || dt === '[DONE]') continue; try { ans += extractDelta(p, JSON.parse(dt)); } catch (e) {} }
+        log('Test IA : ' + (ans ? 'OK ✓ « ' + ans.trim().slice(0, 120) + ' »' : 'réponse vide ✗'));
+      }
+    } catch (e) { log('Test IA : échec ✗ ' + e.message); }
+  }
+  cfg = keep;
 };
 $('#b_forget').onclick = () => { history = []; $('#b_forget').textContent = 'Conversation oubliée ✓'; setTimeout(() => $('#b_forget').textContent = 'Oublier la conversation', 1500); };
 </script>
