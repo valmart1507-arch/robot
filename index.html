@@ -590,6 +590,7 @@ const STYLE_EN = { neutral: 'friendly and natural', calm: 'calm and soft', happy
   surprised: 'surprised, astonished', thinking: 'thoughtful', suspicious: 'suspicious', bored: 'bored, dragging',
   sleepy: 'sleepy, almost yawning', sad: 'sad', cry: 'sad and emotional, close to tears', sob: 'sobbing a little',
   annoyed: 'annoyed', angry: 'grumpy but not mean', dizzy: 'dizzy and confused', evil: 'theatrically evil, playful' };
+let lastTtsErr = '', ttsWarned = 0;
 let aiTurn = false, aiFirst = true, aiRest = '', aiCooldown = 0, aiSrc = null, ttsModels = null;
 
 const useAiVoice = () => cfg.ttsMode === 'ai' && !!cfg.keyGemini && Date.now() > aiCooldown;
@@ -612,7 +613,7 @@ async function listModelsGemini() {
 async function aiSynth(text, m) {
   try {
     const models = await ttsModelList();
-    if (!models.length) return null;
+    if (!models.length) { lastTtsErr = 'aucun modèle de voix IA disponible pour ta clé'; return null; }
     // Par défaut : seulement le texte (sinon certains modèles lisent l'instruction à voix haute)
     const prompt = cfg.aiStyle
       ? `Read the transcript below aloud in French. Speak ONLY the transcript text; never read these instructions or the style.\n` +
@@ -629,7 +630,8 @@ async function aiSynth(text, m) {
       });
       if (r.ok) {
         const parts = ((await r.json()).candidates?.[0]?.content?.parts || []).filter(p => p.inlineData && p.inlineData.data);
-        if (!parts.length) return null;
+        if (!parts.length) { lastTtsErr = 'réponse sans audio (' + model + ')'; return null; }
+        lastTtsErr = '';
         const rate = +((parts[0].inlineData.mimeType || '').match(/rate=(\d+)/) || [0, 24000])[1];
         let bin = parts.map(p => atob(p.inlineData.data)).join('');
         if (bin.startsWith('RIFF')) { const k = bin.indexOf('data'); bin = bin.slice(k >= 0 ? k + 8 : 44); }   // en-tête WAV éventuel
@@ -641,10 +643,22 @@ async function aiSynth(text, m) {
         for (let i = 0; i < fade; i++) { const g = i / fade; ch[i] *= g; ch[n - 1 - i] *= g; }
         return buf;
       }
-      if (r.status === 429) { aiCooldown = Date.now() + 90000; return null; }   // quota : voix du téléphone pendant 1 min 30
+      let body = ''; try { body = await r.text(); } catch (e) {}
+      let msg = ''; try { msg = JSON.parse(body).error.message || ''; } catch (e) { msg = body.slice(0, 160); }
+      lastTtsErr = 'erreur ' + r.status + ' (' + model + ')' + (msg ? ' : ' + msg.slice(0, 200) : '');
+      if (r.status === 429) {
+        const daily = /per ?day|PerDay|daily|quotidien/i.test(body);
+        aiCooldown = Date.now() + (daily ? 3600000 : 60000);     // limite du jour : réessaie dans 1 h ; par minute : 1 min
+        if (Date.now() - ttsWarned > 600000) {
+          ttsWarned = Date.now();
+          setTimeout(() => { showSub(daily ? "Voix IA : limite gratuite du jour atteinte. J'utilise la voix du téléphone en attendant."
+                                           : "Voix IA : trop de demandes d'un coup. Voix du téléphone pendant une minute."); hideSubLater(5000); }, 300);
+        }
+        return null;
+      }
       if (![404, 500, 503].includes(r.status)) return null;
     }
-  } catch (e) { console.warn(e); }
+  } catch (e) { console.warn(e); lastTtsErr = 'échec : ' + (e.message || e); }
   return null;
 }
 function playBuffer(buf, onEnd) {
@@ -1459,10 +1473,15 @@ $('#b_test').onclick = async () => {
   const txt = `Bonjour, je m'appelle ${c.name}. Voici ma voix, j'espère qu'elle te plaît !`;
   try { speechSynthesis.cancel(); } catch (e) {}
   if (c.ttsMode === 'ai' && c.keyGemini) {
-    b.textContent = 'Génération…'; ttsModels = null;
+    b.textContent = 'Génération…'; ttsModels = null; aiCooldown = 0;
     const buf = await aiSynth(txt, 'happy');
     b.textContent = 'Tester la voix';
-    if (buf) playBuffer(buf, () => {}); else { b.textContent = 'Voix IA indisponible, voix du téléphone'; speakSystem(txt, 'happy', () => {}); }
+    if (buf) playBuffer(buf, () => {});
+    else {
+      b.textContent = 'Voix IA indisponible';
+      const out = $('#diag'); out.style.display = 'block'; out.textContent = 'Voix IA : ' + (lastTtsErr || 'raison inconnue');
+      speakSystem(txt, 'happy', () => {});
+    }
   } else speakSystem(txt, 'happy', () => {});
   cfg = keep;
 };
@@ -1498,6 +1517,12 @@ $('#b_diag').onclick = async () => {
       }
     } catch (e) { log('Test IA : échec ✗ ' + e.message); }
   }
+  if (cfg.ttsMode === 'ai' && cfg.keyGemini) {
+    ttsModels = null; aiCooldown = 0;
+    try { const ms = await ttsModelList(); log('Modèles de voix IA : ' + (ms.join(', ') || 'aucun')); } catch (e) { log('Modèles de voix IA : erreur ' + e.message); }
+    const buf = await aiSynth('Bonjour !', 'happy');
+    log('Test voix IA (' + (cfg.aiVoice || 'Leda') + ') : ' + (buf ? 'OK ✓ ' + buf.duration.toFixed(1) + ' s d\'audio' : 'ÉCHEC ✗ ' + (lastTtsErr || '')));
+  } else log('Voix IA : ' + (cfg.ttsMode === 'ai' ? 'clé Gemini manquante' : 'désactivée (voix du téléphone)'));
   cfg = keep;
 };
 $('#b_mic').onclick = async () => {
