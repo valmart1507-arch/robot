@@ -1,6 +1,10 @@
 <!DOCTYPE html>
 <html lang="fr">
 <head>
+<script>
+try { const m = localStorage.getItem('robot-mode'), here = location.pathname.split('/').pop() || 'index.html';
+  if (here === 'index.html' && (m === 'astronaute.html' || m === 'jaguar.html')) location.replace(m); } catch (e) {}
+</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#000000">
@@ -47,6 +51,12 @@
 <div id="set" hidden>
  <div class="box">
   <h2>Réglages</h2>
+  <label>Personnage (change de mode tout de suite)
+    <select id="s_mode">
+      <option value="index.html">Lumi : les yeux du robot</option>
+      <option value="astronaute.html">Nova : l'astronaute</option>
+      <option value="jaguar.html">Jaya : le jaguar</option>
+    </select></label>
   <label>Service d'IA
     <select id="s_provider">
       <option value="gemini">Google Gemini (gratuit)</option>
@@ -1624,6 +1634,18 @@ $('#b_srfull').onclick = async () => {
   }
 };
 $('#b_forget').onclick = () => { history = []; $('#b_forget').textContent = 'Conversation oubliée ✓'; setTimeout(() => $('#b_forget').textContent = 'Oublier la conversation', 1500); };
+</script>
+<script>
+/* Choix du personnage : mémorisé, et index.html ouvre directement le dernier mode choisi */
+(function () {
+  const here = location.pathname.split('/').pop() || 'index.html';
+  const sel = document.getElementById('s_mode'); if (!sel) return;
+  sel.value = [...sel.options].some(o => o.value === here) ? here : 'index.html';
+  sel.addEventListener('change', () => {
+    try { localStorage.setItem('robot-mode', sel.value); } catch (e) {}
+    location.href = sel.value;
+  });
+})();
 </script>
 </body>
 </html>
